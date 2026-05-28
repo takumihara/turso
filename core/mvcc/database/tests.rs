@@ -3303,6 +3303,95 @@ fn test_checkpoint_fault_at_every_point_preserves_data() {
     }
 }
 
+/// Crash-recovery coverage for the Passive auto-checkpoint. For EVERY yield
+/// point: drive a Passive checkpoint until it freezes exactly there, then
+/// abandon it mid-flight WITHOUT resuming (no io.wait on the synthetic yield,
+/// no completion) and restart the database from its on-disk artifacts. This
+/// simulates a process crash at that exact point.
+///
+/// Recovery must reconstruct the full committed row set from whatever durable
+/// state exists. Under Passive the WAL is never truncated, so it stays the
+/// authoritative source at every interruption point: an interruption before
+/// logical-log truncation recovers via startup case 1 (log header still valid
+/// — backfill WAL + boundary, replay nothing past the boundary), and one after
+/// recovers via case 2 (log truncated to 0 / NoLog + committed WAL frames).
+/// Distinct from `test_checkpoint_concurrent_read_correct_at_every_yield_point`,
+/// which restarts only after the checkpoint *completes*; this one restarts
+/// while it is still in-flight. No randomization, no timing dependence.
+#[test]
+fn test_passive_checkpoint_interrupted_at_every_yield_point_recovers() {
+    use strum::IntoEnumIterator;
+
+    for yield_point in CheckpointYieldPoint::iter() {
+        let ctx = format!("{yield_point:?}");
+        let mut db = exhaustive_setup();
+
+        // Scope all Arc-holding state (state machine, pager, mvstore, conn) so
+        // it drops before `db.restart()` reopens the file.
+        {
+            let mvstore = db.get_mvcc_store();
+            let ckpt_conn = db.connect();
+
+            let injector = FixedYieldInjector::new([yield_point.point()]);
+            ckpt_conn.set_yield_injector(Some(injector.clone()));
+
+            let pager = ckpt_conn.pager.load().clone();
+            let mut sm = CheckpointStateMachine::new(
+                pager.clone(),
+                mvstore.clone(),
+                ckpt_conn.clone(),
+                true,
+                ckpt_conn.get_sync_mode(),
+                CheckpointMode::Passive {
+                    upper_bound_inclusive: None,
+                },
+            );
+
+            // Drive until the injector fires (frozen exactly at `yield_point`),
+            // then STOP — do not wait on the synthetic yield, do not resume.
+            let mut interrupted = false;
+            for _ in 0..200_000 {
+                match sm.step(&()) {
+                    Ok(TransitionResult::Continue) => {}
+                    Ok(TransitionResult::Done(_)) => break,
+                    Ok(TransitionResult::Io(io)) => {
+                        if injector.is_empty() {
+                            interrupted = true;
+                            break;
+                        }
+                        io.wait(pager.io.as_ref())
+                            .unwrap_or_else(|e| panic!("[{ctx}] io.wait failed: {e:?}"));
+                    }
+                    Err(e) => {
+                        panic!("[{ctx}] checkpoint step failed before reaching point: {e:?}")
+                    }
+                }
+            }
+            // Coverage guard: the point must actually be reached, otherwise the
+            // iteration silently tests a completed checkpoint, not an interruption.
+            assert!(
+                interrupted && injector.is_empty(),
+                "[{ctx}] yield point was never reached — no interruption happened, so this point is untested"
+            );
+
+            // Abandon the in-flight checkpoint: release the lock + orchestrator
+            // gate it may still hold. Disk state is unaffected — a WAL rollback
+            // just forgets uncommitted frames, which is what a real crash leaves
+            // behind; committed frames (post pager-commit points) stay.
+            sm.cleanup_after_external_io_error();
+            drop(sm);
+            ckpt_conn.set_yield_injector(None);
+            ckpt_conn.close().unwrap();
+        }
+
+        // Crash + restart: reopen from the on-disk files and recover.
+        db.restart();
+        let after_restart = db.connect();
+        exhaustive_assert_complete(&after_restart, &format!("{ctx} post-interrupt-restart"));
+        after_restart.close().unwrap();
+    }
+}
+
 /// What this test checks: if one checkpoint makes a unique-index delete durable in the B-tree
 /// but fails before MVCC cleanup finishes, a later checkpoint retry must not try to delete that
 /// same unique key again.
