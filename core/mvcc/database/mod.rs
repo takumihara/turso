@@ -2581,6 +2581,12 @@ impl<Clock: LogicalClock> StateTransition for CommitStateMachine<Clock> {
                         self.connection.clone(),
                         false,
                         self.connection.get_sync_mode(),
+                        // Auto-checkpoint runs Passive so the WAL→DB backfill
+                        // happens off the blocking_checkpoint_lock and does not
+                        // fight concurrent readers/writers for WAL exclusivity.
+                        crate::storage::wal::CheckpointMode::Passive {
+                            upper_bound_inclusive: None,
+                        },
                     ));
                     let state_machine = Mutex::new(state_machine);
                     self.state = CommitState::Checkpoint { state_machine };
@@ -5266,20 +5272,40 @@ impl<Clock: LogicalClock> MvStore<Clock> {
             ));
         }
 
-        let header = match header_result {
-            HeaderReadResult::Valid(header) => header,
+        match header_result {
+            HeaderReadResult::Valid(header) => {
+                // Interrupted checkpoint with the logical log still present.
+                // Reuse its header so the fresh-header write below keeps the
+                // existing salt chain.
+                self.storage.set_header(header);
+            }
             HeaderReadResult::NoLog => {
-                return Err(LimboError::Corrupt(
-                    "WAL has committed frames but logical log header is missing".to_string(),
-                ))
+                // The committed WAL frames hold the durable B-tree state plus
+                // the `__turso_internal_mvcc_meta` boundary row; an
+                // empty/truncated logical log means there are no
+                // uncheckpointed ops to replay. This is the normal steady
+                // state of a non-stop-the-world (Passive) checkpoint, which
+                // truncates the logical log to 0 but intentionally leaves the
+                // WAL non-empty. Complete the materialization below
+                // (backfill WAL → DB, write a fresh log header, truncate WAL)
+                // exactly as for an interrupted checkpoint. Nothing to set:
+                // update_header writes a fresh header.
+                //
+                // NOTE: `NoLog` cannot distinguish a deliberately-truncated
+                // log from a deleted one, so a deleted log on top of a
+                // committed WAL also recovers here rather than failing closed.
+                // That is the correct outcome — the WAL is the authoritative
+                // durable state and no committed data is lost.
             }
             HeaderReadResult::Invalid => {
+                // A header that is present but fails to decode is a torn
+                // header write / genuine corruption, not a clean truncation —
+                // fail closed.
                 return Err(LimboError::Corrupt(
                     "WAL has committed frames but logical log header is invalid".to_string(),
-                ))
+                ));
             }
-        };
-        self.storage.set_header(header);
+        }
 
         // NOTE: this uses `CheckpointMode::Truncate` to drive WAL backfill only; we still
         // truncate the WAL explicitly below to preserve WAL-last ordering in recovery.

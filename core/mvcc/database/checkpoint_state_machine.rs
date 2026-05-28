@@ -214,6 +214,15 @@ pub struct CheckpointStateMachine<Clock: LogicalClock> {
     update_transaction_state: bool,
     /// The synchronous mode for fsync operations. When set to Off, fsync is skipped.
     sync_mode: SyncMode,
+    /// The WAL checkpoint mode this run should apply when it reaches
+    /// `CheckpointWal`/`TruncateWal`. Auto-checkpoints (post-commit) use
+    /// `Passive` so the WAL→DB backfill runs off the lock without fighting
+    /// concurrent readers/writers; explicit `PRAGMA wal_checkpoint(TRUNCATE)`,
+    /// journal-mode migrations, and `Connection::checkpoint(mode)` pass the
+    /// requested mode so a user-requested TRUNCATE actually empties the WAL.
+    /// `should_restart_log()` (Truncate/Restart) gates the explicit WAL file
+    /// truncation in `TruncateWal`; under `Passive` that step is a pass-through.
+    mode: CheckpointMode,
     /// Internal metadata table info for persisting `persistent_tx_ts_max` atomically with pager commit.
     mvcc_meta_table: Option<(MVTableId, usize)>,
     /// File-backed databases must persist replay boundary durably.
@@ -424,6 +433,7 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
         connection: Arc<Connection>,
         update_transaction_state: bool,
         sync_mode: SyncMode,
+        mode: CheckpointMode,
     ) -> Self {
         let checkpoint_lock = mvstore.blocking_checkpoint_lock.clone();
         // Prevent stale per-connection schema during checkpoint by using the shared DB schema.
@@ -484,6 +494,7 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
             checkpoint_result: None,
             update_transaction_state,
             sync_mode,
+            mode,
             mvcc_meta_table,
             durable_mvcc_metadata,
             staged_checkpoint_header: None,
@@ -512,7 +523,19 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
         update_transaction_state: bool,
         sync_mode: SyncMode,
     ) -> Self {
-        let mut sm = Self::new(pager, mvstore, connection, update_transaction_state, sync_mode);
+        // The flush half never reaches CheckpointWal/TruncateWal (it jumps to
+        // Finalize after the marker publish + GC), so the WAL mode is moot;
+        // Passive is the inert choice.
+        let mut sm = Self::new(
+            pager,
+            mvstore,
+            connection,
+            update_transaction_state,
+            sync_mode,
+            CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            },
+        );
         sm.stop_after_flush = true;
         sm
     }
@@ -943,26 +966,23 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
         let Some(wal) = &self.pager.wal else {
             panic!("No WAL to checkpoint");
         };
-        // Passive: backfill up to the safe frame WITHOUT WAL writer
-        // exclusivity, so it does not fight concurrent workers' WAL read
-        // marks the way TRUNCATE does. Runs UNLOCKED (blocking_checkpoint_lock
-        // released in TakeLock after the marker flip + targeted GC). The WAL
-        // is NOT reset here; it resets via restart-on-write.
+        // The mode is set at construction (see `mode` field):
         //
-        // KNOWN LIMITATION: this leaves the WAL non-empty as a normal steady
-        // state, which the current restart path
-        // (maybe_complete_interrupted_checkpoint) misreads as an interrupted
-        // checkpoint and rejects with
-        // `WAL has committed frames but logical log header is missing`. So
-        // this does NOT survive a restart yet — the recovery model must be
-        // taught that a non-empty WAL is normal (read persistent_tx_ts_max
-        // from mvcc_meta instead of requiring the logical-log header).
-        match wal.checkpoint(
-            &self.pager,
-            CheckpointMode::Passive {
-                upper_bound_inclusive: None,
-            },
-        )? {
+        // - Passive (auto-checkpoint after commit): backfill up to the safe
+        //   frame WITHOUT WAL writer exclusivity, so it does not fight
+        //   concurrent workers' WAL read marks the way TRUNCATE does. Runs
+        //   UNLOCKED (blocking_checkpoint_lock released in TakeLock after the
+        //   marker flip + targeted GC). The WAL is NOT reset here; it resets
+        //   via restart-on-write. The WAL is left non-empty as a normal steady
+        //   state — recovery treats a committed WAL + truncated logical log as
+        //   the Passive steady state (see `maybe_complete_interrupted_checkpoint`,
+        //   startup case 2) and recovers it.
+        //
+        // - Truncate/Restart (explicit `PRAGMA wal_checkpoint(TRUNCATE)`,
+        //   journal-mode migration, `Connection::checkpoint`): backfill ALL
+        //   frames with writer exclusivity and reset the WAL so `TruncateWal`
+        //   can zero the file (SQLite-compatible explicit truncation).
+        match wal.checkpoint(&self.pager, self.mode)? {
             IOResult::Done(result) => Ok(IOResult::Done(result)),
             IOResult::IO(io) => Ok(IOResult::IO(io)),
         }
@@ -2052,10 +2072,30 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
             CheckpointState::TruncateWal => {
                 inject_transition_failure!(self, CheckpointYieldPoint::AfterFsyncLogicalLog);
                 inject_transition_yield!(self, CheckpointYieldPoint::AfterFsyncLogicalLog);
-                // No explicit WAL truncation under Passive: the backfill above
-                // does NOT reset the WAL's max_frame, so zeroing the WAL file
-                // here would orphan max_frame past an empty file
-                // (ShortReadWalFrame). The WAL resets via restart-on-write.
+                if self.mode.should_restart_log() {
+                    // Truncate/Restart: the backfill above ran with writer
+                    // exclusivity and reset the WAL's max_frame, so zeroing the
+                    // WAL file is safe and required for an empty-WAL restart
+                    // (SQLite-compatible explicit truncation). truncate_wal is
+                    // resumable: it re-enters here on IO until Done. The
+                    // one-shot AfterFsyncLogicalLog yield above does not re-fire.
+                    let Some(wal) = &self.pager.wal else {
+                        panic!("No WAL to truncate");
+                    };
+                    let checkpoint_result = self
+                        .checkpoint_result
+                        .as_mut()
+                        .expect("checkpoint_result should be set");
+                    if let IOResult::IO(io) =
+                        wal.truncate_wal(checkpoint_result, self.pager.get_sync_type())?
+                    {
+                        return Ok(TransitionResult::Io(io));
+                    }
+                }
+                // Passive: no explicit WAL truncation. The backfill above does
+                // NOT reset the WAL's max_frame, so zeroing the WAL file here
+                // would orphan max_frame past an empty file (ShortReadWalFrame).
+                // The WAL resets via restart-on-write.
                 self.state = CheckpointState::Finalize;
                 inject_transition_failure!(self, CheckpointYieldPoint::AfterTruncateWal);
                 inject_transition_yield!(self, CheckpointYieldPoint::AfterTruncateWal);
@@ -2319,6 +2359,9 @@ mod tests {
             conn.clone(),
             true,
             conn.get_sync_mode(),
+            CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            },
         );
         checkpoint.durable_txid_max_old = std::num::NonZeroU64::new(10);
         checkpoint.durable_txid_max_new = 10;
