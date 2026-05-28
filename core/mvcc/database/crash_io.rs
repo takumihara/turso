@@ -1,10 +1,13 @@
 //! `CrashIO` — a deterministic, crash-fidelity in-memory IO backend for tests.
 //!
 //! Unlike `MemoryIO` (where every write is instantly durable) this backend
-//! models *fsync-gated* durability: a write only becomes durable when the file
-//! is `sync`ed. `crash(loss_probability, rng)` then simulates a power-loss
-//! event — each page written since its last `sync` is independently **lost**
-//! with probability `loss_probability`, otherwise it survives.
+//! models *fsync-gated* durability: a mutation only becomes durable when the
+//! file is `sync`ed. `crash(loss_probability, rng)` then simulates a power-loss
+//! event by replaying the un-synced mutations onto the last durable image, each
+//! surviving independently with probability `1 - loss_probability`. A **write**
+//! resolves per page (and its size-extension survives together with its data);
+//! a **truncate** resolves **atomically** — a real `ftruncate` is crash-atomic,
+//! so the model never fabricates "old size, but page 0 freed".
 //!
 //! Why probabilistic (not "always lose un-fsynced")? Real hardware sometimes
 //! retains un-fsynced data. Modeling that surfaces a distinct bug class:
@@ -22,7 +25,7 @@ use crate::io::{Buffer, Clock, Completion, File, FileId, FileSyncType, OpenFlags
 use crate::sync::Mutex;
 use crate::Result;
 use rand::Rng;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
@@ -36,15 +39,39 @@ fn zero_page() -> Page {
     Box::new([0u8; PAGE_SIZE])
 }
 
+/// One un-synced mutation, retained in issue order so a crash can resolve
+/// durability faithfully:
+///
+/// - **Writes** resolve per page (page-cache granularity) — a multi-page write
+///   can be torn across pages, and the size-extension a write produced is
+///   carried *with* its data so size can never outlive the bytes it exposed
+///   (no "size grew but the data didn't persist").
+/// - **Truncate** resolves **atomically**: its size change and page removals
+///   are one journaled metadata op. A real `ftruncate` is crash-atomic — after
+///   a crash the file is either fully truncated or not at all; it can never be
+///   left at the old size with page 0 freed. Modeling it per-page (as the old
+///   `dirty`-set code did) fabricated that impossible state.
+enum CrashOp {
+    Write {
+        page_no: usize,
+        content: Page,
+        /// File size after the `pwrite` that produced this page.
+        new_size: u64,
+    },
+    Truncate {
+        len: u64,
+    },
+}
+
 #[derive(Default)]
 struct CrashFileInner {
     /// Current visible contents (what reads observe).
     live: BTreeMap<usize, Page>,
     /// Contents as of the last successful `sync` — the floor a crash reverts to.
     durable: BTreeMap<usize, Page>,
-    /// Page numbers whose `live` content differs from `durable` (written or
-    /// removed since the last `sync`). These are the pages at risk on a crash.
-    dirty: HashSet<usize>,
+    /// Un-synced mutations since the last `sync`, in issue order. A crash
+    /// replays these onto `durable`, each surviving independently.
+    ops: Vec<CrashOp>,
     live_size: u64,
     durable_size: u64,
 }
@@ -84,44 +111,62 @@ impl CrashFile {
         Ok(())
     }
 
-    /// Apply a simulated crash: each dirty page independently survives with
-    /// probability `1 - loss_probability`; the file size change since the last
-    /// sync survives with the same independent coin. Everything resolves to a
-    /// new durable floor (the post-crash on-disk image). Returns how many
-    /// un-fsynced pages were lost vs retained, so callers can prove a crash
-    /// actually bit (a test that never drops anything is vacuous).
+    /// Apply a simulated crash by replaying the un-synced ops onto the last
+    /// durable image, in issue order. Each op survives independently with
+    /// probability `1 - loss_probability`:
+    ///
+    /// - A **write** op surviving applies its page *and* the size it produced
+    ///   together (size never outlives its data); losing it reverts that page.
+    /// - A **truncate** op surviving applies its size change and page removals
+    ///   atomically; losing it is a complete no-op (the truncate never
+    ///   happened). This is what makes the model faithful to a real crash-atomic
+    ///   `ftruncate`: there is no path to "old size, page 0 freed".
+    ///
+    /// Everything resolves to a new durable floor (the post-crash on-disk
+    /// image). Returns how many un-fsynced write-pages were lost vs retained, so
+    /// callers can prove a crash actually bit (a test that never drops anything
+    /// is vacuous).
     fn apply_crash(&self, loss_probability: f64, rng: &mut impl Rng) -> CrashStats {
         let mut inner = self.inner.lock();
-        let dirty: Vec<usize> = inner.dirty.iter().copied().collect();
-        let mut result = inner.durable.clone();
+        let ops = std::mem::take(&mut inner.ops);
+        let mut pages = inner.durable.clone();
+        let mut size = inner.durable_size;
         let mut stats = CrashStats::default();
-        for page_no in dirty {
-            if rng.random_bool(loss_probability) {
-                // Lost: keep the durable (pre-write) version, already in `result`.
-                stats.pages_lost += 1;
-                continue;
-            }
-            // Survived: adopt the live version (or the removal, for a truncate).
-            stats.pages_retained += 1;
-            match inner.live.get(&page_no) {
-                Some(page) => {
-                    result.insert(page_no, page.clone());
+        for op in &ops {
+            let survived = !rng.random_bool(loss_probability);
+            match op {
+                CrashOp::Write {
+                    page_no,
+                    content,
+                    new_size,
+                } => {
+                    if survived {
+                        stats.pages_retained += 1;
+                        pages.insert(*page_no, content.clone());
+                        size = size.max(*new_size);
+                    } else {
+                        stats.pages_lost += 1;
+                    }
                 }
-                None => {
-                    result.remove(&page_no);
+                CrashOp::Truncate { len } => {
+                    if survived {
+                        size = *len;
+                        let drop: Vec<usize> = pages
+                            .keys()
+                            .copied()
+                            .filter(|&k| k * PAGE_SIZE >= *len as usize)
+                            .collect();
+                        for k in drop {
+                            pages.remove(&k);
+                        }
+                    }
                 }
             }
         }
-        let size = if rng.random_bool(loss_probability) {
-            inner.durable_size
-        } else {
-            inner.live_size
-        };
-        inner.live = result.clone();
-        inner.durable = result;
+        inner.live = pages.clone();
+        inner.durable = pages;
         inner.live_size = size;
         inner.durable_size = size;
-        inner.dirty.clear();
         stats
     }
 }
@@ -193,10 +238,12 @@ impl File for CrashFile {
             return Ok(c);
         }
         let mut inner = self.inner.lock();
+        let new_size = core::cmp::max(pos + buf_len as u64, inner.live_size);
         let mut offset = pos as usize;
         let mut remaining = buf_len;
         let mut buf_offset = 0;
         let data = buffer.as_slice();
+        let mut touched: Vec<usize> = Vec::new();
         while remaining > 0 {
             let page_no = offset / PAGE_SIZE;
             let page_offset = offset % PAGE_SIZE;
@@ -206,13 +253,27 @@ impl File for CrashFile {
                 page[page_offset..page_offset + bytes]
                     .copy_from_slice(&data[buf_offset..buf_offset + bytes]);
             }
-            inner.dirty.insert(page_no);
+            touched.push(page_no);
             offset += bytes;
             buf_offset += bytes;
             remaining -= bytes;
         }
-        let new_size = core::cmp::max(pos + buf_len as u64, inner.live_size);
         inner.live_size = new_size;
+        // Record one write op per touched page (per-page tearing on crash),
+        // each carrying the resulting file size so a page's bytes and the size
+        // they exposed survive or are lost together.
+        for page_no in touched {
+            let content = inner
+                .live
+                .get(&page_no)
+                .expect("page just written")
+                .clone();
+            inner.ops.push(CrashOp::Write {
+                page_no,
+                content,
+                new_size,
+            });
+        }
         c.complete(buf_len as i32);
         Ok(c)
     }
@@ -222,7 +283,7 @@ impl File for CrashFile {
         let mut inner = self.inner.lock();
         inner.durable = inner.live.clone();
         inner.durable_size = inner.live_size;
-        inner.dirty.clear();
+        inner.ops.clear();
         c.complete(0);
         Ok(c)
     }
@@ -239,10 +300,12 @@ impl File for CrashFile {
                 .collect();
             for k in removed {
                 inner.live.remove(&k);
-                inner.dirty.insert(k);
             }
         }
         inner.live_size = len;
+        // A truncate resolves atomically on crash (one op), unlike the old
+        // dirty-page model that let the size and the page removals disagree.
+        inner.ops.push(CrashOp::Truncate { len });
         c.complete(0);
         Ok(c)
     }

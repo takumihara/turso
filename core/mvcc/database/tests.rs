@@ -1618,8 +1618,8 @@ fn test_checkpoint_truncates_wal_last() {
             );
             assert_eq!(
                 mvcc_store.get_logical_log_file().size().unwrap(),
-                crate::mvcc::persistent_storage::logical_log::LOG_HDR_SIZE as u64,
-                "logical log should be reclaimed to the header (page 0 kept for crash-safety)"
+                0,
+                "logical log should be truncated to 0"
             );
         }
 
@@ -1640,8 +1640,8 @@ fn test_checkpoint_truncates_wal_last() {
     assert_eq!(final_wal_len, 0);
     assert_eq!(
         mvcc_store.get_logical_log_file().size().unwrap(),
-        crate::mvcc::persistent_storage::logical_log::LOG_HDR_SIZE as u64,
-        "logical log should be reclaimed to the header after checkpoint (page 0 kept for crash-safety)"
+        0,
+        "logical log should be truncated to 0 after checkpoint"
     );
 }
 
@@ -1987,8 +1987,8 @@ fn test_empty_log_recovery_loads_checkpoint_watermark() {
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         assert_eq!(
             mvcc_store.get_logical_log_file().size().unwrap(),
-            crate::mvcc::persistent_storage::logical_log::LOG_HDR_SIZE as u64,
-            "logical log should be reclaimed to the header after checkpoint (page 0 kept for crash-safety)"
+            0,
+            "logical log should be truncated to 0 after checkpoint"
         );
         let meta = get_rows(
             &conn,
@@ -3397,11 +3397,9 @@ fn test_checkpoint_fault_at_every_point_preserves_data() {
 /// Recovery must reconstruct the full committed row set from whatever durable
 /// state exists. Under Passive the WAL is never truncated, so it stays the
 /// authoritative source at every interruption point: an interruption before
-/// logical-log truncation recovers via startup case 1 (the original log header
-/// is still valid), and one after recovers via case 1 as well (the log is
-/// truncated to a fresh 56-byte header — page 0 is always kept — so it presents
-/// a valid header with no replayable frames + committed WAL frames). A genuine
-/// case 2 (NoLog + committed WAL) now only arises from a deleted log.
+/// logical-log truncation recovers via startup case 1 (log header still valid),
+/// and one after recovers via case 2 (log truncated to 0 / NoLog + committed
+/// WAL frames).
 /// Distinct from `test_checkpoint_concurrent_read_correct_at_every_yield_point`,
 /// which restarts only after the checkpoint *completes*; this one restarts
 /// while it is still in-flight. No randomization, no timing dependence.
@@ -3477,592 +3475,6 @@ fn test_passive_checkpoint_interrupted_at_every_yield_point_recovers() {
         exhaustive_assert_complete(&after_restart, &format!("{ctx} post-interrupt-restart"));
         after_restart.close().unwrap();
     }
-}
-
-/// Number of distinct crash-coin seeds the crash fuzzers run per case at the
-/// probabilistic durability setting (`loss_p < 1.0`). Each seed picks a
-/// different surviving-page subset of the un-fsynced set, so more seeds explore
-/// more crash images — which is where a latent duplication / torn-state bug
-/// would most plausibly hide. The strict setting (`loss_p = 1.0`) is
-/// deterministic (all un-fsynced data lost), so it runs once regardless.
-/// Tunable in one place if these fuzzers ever dominate test time.
-const CRASH_FUZZ_PROB_SEEDS: usize = 8;
-
-/// One case of the crash fuzzer: build a fresh CrashIO-backed MVCC database,
-/// commit `n` rows, drive a Passive checkpoint until it freezes at `point`,
-/// then simulate a power-loss crash (each un-fsynced page lost with probability
-/// `loss_p`), reopen, and assert recovery reconstructs EXACTLY the committed
-/// row set — no loss (every committed row present) and no duplication (no extra
-/// rows / index entries). `loss_p` is seeded deterministically off `case_idx`,
-/// so a failure reproduces from the same `(case_idx, point, loss_p)`.
-///
-/// Unlike the PlatformIO-backed restart tests, CrashIO models fsync-gated
-/// durability: a plain reopen would see un-fsynced writes, but `crash()` drops
-/// them, so this exercises the real "did we fsync before we relied on it"
-/// invariants. The probabilistic (`loss_p < 1.0`) survival of un-fsynced pages
-/// is what can produce data living in two durable places at once (e.g. a WAL
-/// backfill frame AND its source logical-log frame) — the integrity_check +
-/// exact-count assertions catch any double-apply.
-fn crash_fuzz_case(
-    case_idx: u64,
-    point: CheckpointYieldPoint,
-    loss_p: f64,
-    n: i64,
-) -> super::crash_io::CrashStats {
-    use super::crash_io::CrashIO;
-    use rand::SeedableRng;
-
-    let ctx = format!("case={case_idx} {point:?} loss_p={loss_p}");
-    let path = format!("/crash_fuzz_{case_idx}.db");
-    // CrashIO::file_id returns Err, so these opens bypass the global
-    // DATABASE_MANAGER (no cross-test races, every open re-bootstraps).
-    let crash_io: Arc<CrashIO> = Arc::new(CrashIO::new());
-
-    let db = Database::open_file(crash_io.clone(), &path)
-        .unwrap_or_else(|e| panic!("[{ctx}] open failed: {e:?}"));
-    {
-        let conn = db.connect().unwrap();
-        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
-        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
-            .unwrap();
-        conn.execute("CREATE INDEX idx_v ON t(v)").unwrap();
-        for i in 1..=n {
-            conn.execute(&format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
-                .unwrap();
-        }
-
-        let mvstore = db.get_mv_store().clone().unwrap();
-        let injector = FixedYieldInjector::new([point.point()]);
-        conn.set_yield_injector(Some(injector.clone()));
-        let pager = conn.pager.load().clone();
-        let mut sm = CheckpointStateMachine::new(
-            pager.clone(),
-            mvstore,
-            conn.clone(),
-            true,
-            conn.get_sync_mode(),
-            CheckpointMode::Passive {
-                upper_bound_inclusive: None,
-            },
-        );
-        for _ in 0..200_000 {
-            match sm.step(&()) {
-                Ok(TransitionResult::Continue) => {}
-                Ok(TransitionResult::Done(_)) => break,
-                Ok(TransitionResult::Io(io)) => {
-                    if injector.is_empty() {
-                        break; // frozen exactly at `point` — crash here
-                    }
-                    io.wait(pager.io.as_ref())
-                        .unwrap_or_else(|e| panic!("[{ctx}] io.wait failed: {e:?}"));
-                }
-                Err(_) => break, // checkpoint erred at `point` — crash here too
-            }
-        }
-        // True crash: drop the SM WITHOUT cleanup_after_external_io_error, so no
-        // graceful rollback runs — recovery must reconstruct from the on-disk
-        // image alone. conn drops at the end of this scope.
-        drop(sm);
-        conn.set_yield_injector(None);
-    }
-
-    // Power-loss: each un-fsynced page is lost with probability `loss_p`.
-    let mut rng = rand::rngs::StdRng::seed_from_u64(case_idx);
-    let stats = crash_io.crash(loss_p, &mut rng);
-    drop(db);
-
-    // Reopen from the crashed image; `connect()` runs MVCC recovery. The old
-    // Database was dropped above and CrashIO bypasses the registry, so this is a
-    // genuinely fresh open that re-bootstraps from the on-disk image.
-    let db2 = Database::open_file(crash_io.clone(), &path)
-        .unwrap_or_else(|e| panic!("[{ctx}] reopen failed: {e:?}"));
-    let conn2 = db2
-        .connect()
-        .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect failed: {e:?}"));
-
-    let rows = get_rows(&conn2, "SELECT id, v FROM t ORDER BY id");
-    assert_eq!(
-        rows.len() as i64,
-        n,
-        "[{ctx}] expected {n} rows, got {} (data loss or duplication)",
-        rows.len()
-    );
-    for (i, row) in rows.iter().enumerate() {
-        let id = (i as i64) + 1;
-        assert_eq!(row[0].as_int().unwrap(), id, "[{ctx}] row id");
-        assert_eq!(row[1].to_string(), format!("v{id}"), "[{ctx}] row v");
-    }
-    let cnt = get_rows(&conn2, "SELECT count(*) FROM t");
-    assert_eq!(
-        cnt[0][0].as_int().unwrap(),
-        n,
-        "[{ctx}] count(*) mismatch — duplicated rows?"
-    );
-    let ic = get_rows(&conn2, "PRAGMA integrity_check");
-    assert_eq!(
-        ic[0][0].to_string(),
-        "ok",
-        "[{ctx}] integrity_check failed (index/table divergence?): {ic:?}"
-    );
-    stats
-}
-
-/// Crash fuzzer: for every checkpoint yield point, under both a strict crash
-/// (loss_p = 1.0, all un-fsynced data lost) and a probabilistic crash
-/// (loss_p = 0.5, un-fsynced data may survive — the duplication-surfacing
-/// model), across a few seeds, crash a Passive checkpoint mid-flight on a
-/// CrashIO-backed database and assert recovery reconstructs exactly the
-/// committed row set. Deterministic per `(seed, point, loss_p)`.
-#[test]
-fn test_checkpoint_crash_fuzz_recovers_exact_set() {
-    use strum::IntoEnumIterator;
-
-    let n = 8i64;
-    let mut case_idx = 0u64;
-    let mut total = super::crash_io::CrashStats::default();
-    let mut strict_lost = 0usize;
-    let mut prob_retained = 0usize;
-    for _seed in 0..3u64 {
-        for point in CheckpointYieldPoint::iter() {
-            for loss_p in std::iter::once(1.0f64).chain(std::iter::repeat(0.5f64).take(CRASH_FUZZ_PROB_SEEDS)) {
-                let s = crash_fuzz_case(case_idx, point, loss_p, n);
-                total.pages_lost += s.pages_lost;
-                total.pages_retained += s.pages_retained;
-                if loss_p == 1.0 {
-                    strict_lost += s.pages_lost;
-                } else {
-                    prob_retained += s.pages_retained;
-                }
-                case_idx += 1;
-            }
-        }
-    }
-    // Teeth guards: the fuzzer is only meaningful if the crashes actually drop
-    // un-fsynced data (otherwise every reopen is a clean restart), and if the
-    // probabilistic model actually retains some un-fsynced data (otherwise it
-    // never exercises the duplication path).
-    assert!(
-        strict_lost > 0,
-        "strict crashes (loss_p=1.0) never dropped any un-fsynced page — fuzzer is vacuous (total={total:?})"
-    );
-    assert!(
-        prob_retained > 0,
-        "probabilistic crashes (loss_p=0.5) never retained any un-fsynced page — duplication path untested (total={total:?})"
-    );
-}
-
-/// One case of the commit-path crash fuzzer. Commits `base` rows, runs a
-/// Passive checkpoint (so the in-flight commit is the FIRST write after a log
-/// truncation — the header-fused-with-first-frame path), then crashes an
-/// additional in-flight commit at its `fault_n`-th mutating IO, applies the
-/// durability crash, reopens, and asserts recovery is consistent:
-///   - the `base` committed rows are always present (durable before the fault),
-///   - the in-flight row is all-or-nothing (present iff its log frame became
-///     durable) — never partial,
-///   - no duplication (count(*) matches; integrity_check ok).
-/// Returns whether the in-flight commit actually faulted (so the caller can
-/// stop enumerating once `fault_n` exceeds the commit's mutating-IO count).
-fn crash_fuzz_commit_case(case_idx: u64, fault_n: i64, loss_p: f64, base: i64) -> bool {
-    use super::crash_io::CrashIO;
-    use rand::SeedableRng;
-
-    let ctx = format!("commit case={case_idx} fault_n={fault_n} loss_p={loss_p}");
-    let path = format!("/commit_fuzz_{case_idx}.db");
-    let crash_io: Arc<CrashIO> = Arc::new(CrashIO::new());
-
-    let db = Database::open_file(crash_io.clone(), &path)
-        .unwrap_or_else(|e| panic!("[{ctx}] open failed: {e:?}"));
-    let faulted;
-    {
-        let conn = db.connect().unwrap();
-        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
-        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
-            .unwrap();
-        conn.execute("CREATE INDEX idx_v ON t(v)").unwrap();
-        for i in 1..=base {
-            conn.execute(&format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
-                .unwrap();
-        }
-        // Truncate the log so the in-flight commit is the first write (its log
-        // record is fused with the freshly-(re)written header).
-        conn.checkpoint(CheckpointMode::Passive {
-            upper_bound_inclusive: None,
-        })
-        .unwrap_or_else(|e| panic!("[{ctx}] checkpoint failed: {e:?}"));
-
-        // Crash the in-flight commit at its fault_n-th mutating IO. Arming
-        // resets the IO counter, so only this commit's IOs are counted.
-        crash_io.arm_fault_at_io(fault_n);
-        let res = conn.execute(&format!(
-            "INSERT INTO t VALUES ({}, 'v{}')",
-            base + 1,
-            base + 1
-        ));
-        crash_io.disarm_fault();
-        faulted = res.is_err();
-    }
-
-    let mut rng = rand::rngs::StdRng::seed_from_u64(case_idx);
-    crash_io.crash(loss_p, &mut rng);
-    drop(db);
-
-    let db2 = Database::open_file(crash_io.clone(), &path)
-        .unwrap_or_else(|e| panic!("[{ctx}] reopen failed: {e:?}"));
-    let conn2 = db2
-        .connect()
-        .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect failed: {e:?}"));
-
-    let rows = get_rows(&conn2, "SELECT id, v FROM t ORDER BY id");
-    assert!(
-        rows.len() == base as usize || rows.len() == base as usize + 1,
-        "[{ctx}] expected {base} or {} rows, got {} (atomicity violated / duplication)",
-        base + 1,
-        rows.len()
-    );
-    for i in 0..(base as usize) {
-        let id = (i as i64) + 1;
-        assert_eq!(rows[i][0].as_int().unwrap(), id, "[{ctx}] base row id");
-        assert_eq!(
-            rows[i][1].to_string(),
-            format!("v{id}"),
-            "[{ctx}] base row v"
-        );
-    }
-    if rows.len() == base as usize + 1 {
-        assert_eq!(
-            rows[base as usize][0].as_int().unwrap(),
-            base + 1,
-            "[{ctx}] in-flight row id"
-        );
-        assert_eq!(
-            rows[base as usize][1].to_string(),
-            format!("v{}", base + 1),
-            "[{ctx}] in-flight row v"
-        );
-    }
-    let cnt = get_rows(&conn2, "SELECT count(*) FROM t");
-    assert_eq!(
-        cnt[0][0].as_int().unwrap(),
-        rows.len() as i64,
-        "[{ctx}] count(*) mismatch — duplicated rows?"
-    );
-    let ic = get_rows(&conn2, "PRAGMA integrity_check");
-    assert_eq!(
-        ic[0][0].to_string(),
-        "ok",
-        "[{ctx}] integrity_check failed: {ic:?}"
-    );
-    faulted
-}
-
-/// Crash fuzzer for the COMMIT path: crash an in-flight commit at every one of
-/// its mutating IOs (under strict and probabilistic durability), reopen, and
-/// assert atomicity (all-or-nothing) + no duplication + integrity. This drives
-/// the commit through the log-append -> log-fsync window — including the
-/// first-write header-fused-with-frame write — which the checkpoint fuzzer
-/// cannot reach (it only crashes the checkpoint state machine).
-#[test]
-fn test_commit_crash_fuzz_atomic_and_recovers() {
-    let base = 4i64;
-    let mut case_idx = 0u64;
-    let mut any_faulted = false;
-    // Enumerate the in-flight commit's mutating IOs until a fault point past
-    // its IO count no longer fires (safety bound well above a commit's IO count).
-    for fault_n in 1..=40i64 {
-        let mut faulted_any = false;
-        for loss_p in std::iter::once(1.0f64).chain(std::iter::repeat(0.5f64).take(CRASH_FUZZ_PROB_SEEDS)) {
-            let faulted = crash_fuzz_commit_case(case_idx, fault_n, loss_p, base);
-            case_idx += 1;
-            faulted_any |= faulted;
-        }
-        if faulted_any {
-            any_faulted = true;
-        } else {
-            // fault_n exceeded the commit's mutating-IO count for both
-            // probabilities — every IO has now been crash-tested.
-            break;
-        }
-    }
-    assert!(
-        any_faulted,
-        "the commit fuzzer never injected a fault — vacuous (commit issued no countable IOs?)"
-    );
-}
-
-/// One case of the per-IO checkpoint crash fuzzer. Commits `n` rows, then drives
-/// a Passive checkpoint with a fault armed at its `fault_n`-th mutating IO,
-/// applies the durability crash, reopens, and asserts recovery reconstructs
-/// exactly the `n` committed rows (no loss, no dup, integrity ok). Returns
-/// whether the checkpoint faulted at `fault_n`.
-///
-/// Unlike `test_checkpoint_crash_fuzz_recovers_exact_set` (which crashes at
-/// state-machine yield points), this crashes at every *IO*, so it reaches the
-/// boundaries INSIDE a single state — in particular `commit_tx`'s WAL-commit-
-/// frame write and the WAL fsync, the atomicity window the coarse yield points
-/// cannot freeze between.
-fn crash_fuzz_checkpoint_io_case(case_idx: u64, fault_n: i64, loss_p: f64, n: i64) -> bool {
-    use super::crash_io::CrashIO;
-    use rand::SeedableRng;
-
-    let ctx = format!("ckpt-io case={case_idx} fault_n={fault_n} loss_p={loss_p}");
-    let path = format!("/ckpt_io_fuzz_{case_idx}.db");
-    let crash_io: Arc<CrashIO> = Arc::new(CrashIO::new());
-
-    let db = Database::open_file(crash_io.clone(), &path)
-        .unwrap_or_else(|e| panic!("[{ctx}] open failed: {e:?}"));
-    let faulted;
-    {
-        let conn = db.connect().unwrap();
-        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
-        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
-            .unwrap();
-        conn.execute("CREATE INDEX idx_v ON t(v)").unwrap();
-        for i in 1..=n {
-            conn.execute(&format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
-                .unwrap();
-        }
-
-        let mvstore = db.get_mv_store().clone().unwrap();
-        let pager = conn.pager.load().clone();
-        let mut sm = CheckpointStateMachine::new(
-            pager.clone(),
-            mvstore,
-            conn.clone(),
-            true,
-            conn.get_sync_mode(),
-            CheckpointMode::Passive {
-                upper_bound_inclusive: None,
-            },
-        );
-        // Arm after setup so only the checkpoint's IOs are counted.
-        crash_io.arm_fault_at_io(fault_n);
-        let mut faulted_local = false;
-        for _ in 0..200_000 {
-            match sm.step(&()) {
-                Ok(TransitionResult::Continue) => {}
-                Ok(TransitionResult::Done(_)) => break,
-                Ok(TransitionResult::Io(io)) => {
-                    if io.wait(pager.io.as_ref()).is_err() {
-                        faulted_local = true;
-                        break;
-                    }
-                }
-                Err(_) => {
-                    faulted_local = true;
-                    break;
-                }
-            }
-        }
-        crash_io.disarm_fault();
-        drop(sm);
-        faulted = faulted_local;
-    }
-
-    let mut rng = rand::rngs::StdRng::seed_from_u64(case_idx);
-    crash_io.crash(loss_p, &mut rng);
-    drop(db);
-
-    let db2 = Database::open_file(crash_io.clone(), &path)
-        .unwrap_or_else(|e| panic!("[{ctx}] reopen failed: {e:?}"));
-    let conn2 = db2
-        .connect()
-        .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect failed: {e:?}"));
-
-    let rows = get_rows(&conn2, "SELECT id, v FROM t ORDER BY id");
-    assert_eq!(
-        rows.len() as i64,
-        n,
-        "[{ctx}] expected {n} rows, got {} (loss or duplication)",
-        rows.len()
-    );
-    for (i, row) in rows.iter().enumerate() {
-        let id = (i as i64) + 1;
-        assert_eq!(row[0].as_int().unwrap(), id, "[{ctx}] row id");
-        assert_eq!(row[1].to_string(), format!("v{id}"), "[{ctx}] row v");
-    }
-    let cnt = get_rows(&conn2, "SELECT count(*) FROM t");
-    assert_eq!(
-        cnt[0][0].as_int().unwrap(),
-        n,
-        "[{ctx}] count(*) mismatch — duplicated rows?"
-    );
-    let ic = get_rows(&conn2, "PRAGMA integrity_check");
-    assert_eq!(
-        ic[0][0].to_string(),
-        "ok",
-        "[{ctx}] integrity_check failed: {ic:?}"
-    );
-    faulted
-}
-
-/// Per-IO checkpoint crash fuzzer: crash a Passive checkpoint at every one of
-/// its mutating IOs (strict + probabilistic durability), reopen, assert the
-/// exact committed set recovers. Reaches the `commit_tx` frame-write -> WAL
-/// fsync window (#1) that the state-boundary yield-point fuzzer cannot.
-#[test]
-fn test_checkpoint_io_crash_fuzz_recovers_exact_set() {
-    let n = 6i64;
-    let mut case_idx = 0u64;
-    let mut any_faulted = false;
-    for fault_n in 1..=200i64 {
-        let mut faulted_any = false;
-        for loss_p in std::iter::once(1.0f64).chain(std::iter::repeat(0.5f64).take(CRASH_FUZZ_PROB_SEEDS)) {
-            let faulted = crash_fuzz_checkpoint_io_case(case_idx, fault_n, loss_p, n);
-            case_idx += 1;
-            faulted_any |= faulted;
-        }
-        if faulted_any {
-            any_faulted = true;
-        } else {
-            break;
-        }
-    }
-    assert!(
-        any_faulted,
-        "the per-IO checkpoint fuzzer never injected a fault — vacuous"
-    );
-}
-
-/// One case of the recovery crash fuzzer. Builds a durable on-disk state that
-/// requires real recovery work on reopen — a completed Passive checkpoint
-/// (committed WAL + header-only log) followed by `extra` more commits (log
-/// frames above the boundary) — then reopens with a fault armed at the
-/// `fault_n`-th recovery IO so recovery aborts mid-flight, applies the
-/// durability crash, and reopens AGAIN cleanly. Recovery must converge to the
-/// exact `base + extra` committed rows on the second reopen: recovery's own
-/// multi-step disk sequence (WAL->DB backfill, DB fsync, fresh log header, WAL
-/// truncate, log replay) must be crash-safe and resumable.
-///
-/// This is conversion-proof: it crashes at the IO layer, so it works whether
-/// recovery is straight-line `io.block` code or an async state machine.
-/// Returns whether the first reopen actually faulted at `fault_n`.
-fn crash_fuzz_recovery_case(case_idx: u64, fault_n: i64, loss_p: f64, base: i64, extra: i64) -> bool {
-    use super::crash_io::CrashIO;
-    use rand::SeedableRng;
-
-    let ctx = format!("recovery case={case_idx} fault_n={fault_n} loss_p={loss_p}");
-    let path = format!("/recovery_fuzz_{case_idx}.db");
-    let total = base + extra;
-    let crash_io: Arc<CrashIO> = Arc::new(CrashIO::new());
-
-    // Setup: leave a recovery-requiring on-disk state.
-    {
-        let db = Database::open_file(crash_io.clone(), &path)
-            .unwrap_or_else(|e| panic!("[{ctx}] setup open failed: {e:?}"));
-        let conn = db.connect().unwrap();
-        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
-        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
-            .unwrap();
-        conn.execute("CREATE INDEX idx_v ON t(v)").unwrap();
-        for i in 1..=base {
-            conn.execute(&format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
-                .unwrap();
-        }
-        // Run a Passive checkpoint to completion: WAL holds committed frames,
-        // log is reclaimed to a header. Reopen must reconcile the committed WAL.
-        let mvstore = db.get_mv_store().clone().unwrap();
-        let pager = conn.pager.load().clone();
-        let mut sm = CheckpointStateMachine::new(
-            pager.clone(),
-            mvstore,
-            conn.clone(),
-            true,
-            conn.get_sync_mode(),
-            CheckpointMode::Passive {
-                upper_bound_inclusive: None,
-            },
-        );
-        for _ in 0..200_000 {
-            match sm.step(&()) {
-                Ok(TransitionResult::Continue) => {}
-                Ok(TransitionResult::Done(_)) => break,
-                Ok(TransitionResult::Io(io)) => io
-                    .wait(pager.io.as_ref())
-                    .unwrap_or_else(|e| panic!("[{ctx}] setup checkpoint io: {e:?}")),
-                Err(e) => panic!("[{ctx}] setup checkpoint failed: {e:?}"),
-            }
-        }
-        drop(sm);
-        // More commits append fresh log frames above the durable boundary, so
-        // reopen must ALSO replay the logical log on top of the WAL reconcile.
-        for i in (base + 1)..=total {
-            conn.execute(&format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
-                .unwrap();
-        }
-        drop(conn);
-        drop(db);
-    }
-
-    // Reopen #1: recovery runs during open and aborts at its fault_n-th IO.
-    crash_io.arm_fault_at_io(fault_n);
-    let faulted = Database::open_file(crash_io.clone(), &path).is_err();
-    crash_io.disarm_fault();
-
-    // Crash: drop un-fsynced writes from the partially-applied recovery.
-    let mut rng = rand::rngs::StdRng::seed_from_u64(case_idx);
-    crash_io.crash(loss_p, &mut rng);
-
-    // Reopen #2 clean: recovery must now run to completion and converge.
-    let db2 = Database::open_file(crash_io.clone(), &path)
-        .unwrap_or_else(|e| panic!("[{ctx}] second reopen failed: {e:?}"));
-    let conn2 = db2
-        .connect()
-        .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect failed: {e:?}"));
-
-    let rows = get_rows(&conn2, "SELECT id, v FROM t ORDER BY id");
-    assert_eq!(
-        rows.len() as i64,
-        total,
-        "[{ctx}] expected {total} rows, got {} (recovery lost or duplicated data)",
-        rows.len()
-    );
-    for (i, row) in rows.iter().enumerate() {
-        let id = (i as i64) + 1;
-        assert_eq!(row[0].as_int().unwrap(), id, "[{ctx}] row id");
-        assert_eq!(row[1].to_string(), format!("v{id}"), "[{ctx}] row v");
-    }
-    let cnt = get_rows(&conn2, "SELECT count(*) FROM t");
-    assert_eq!(
-        cnt[0][0].as_int().unwrap(),
-        total,
-        "[{ctx}] count(*) mismatch — duplicated rows?"
-    );
-    let ic = get_rows(&conn2, "PRAGMA integrity_check");
-    assert_eq!(
-        ic[0][0].to_string(),
-        "ok",
-        "[{ctx}] integrity_check failed: {ic:?}"
-    );
-    faulted
-}
-
-/// Crash fuzzer for the RECOVERY path: crash recovery itself at every one of its
-/// mutating IOs (strict + probabilistic durability), then reopen cleanly and
-/// assert recovery converges to the exact committed set. Recovery's multi-step
-/// disk sequence must be crash-safe and resumable. Conversion-proof — operates
-/// at the IO layer, so it holds whether recovery is `io.block` or async.
-#[test]
-fn test_recovery_crash_fuzz_converges() {
-    let (base, extra) = (4i64, 3i64);
-    let mut case_idx = 0u64;
-    let mut any_faulted = false;
-    for fault_n in 1..=200i64 {
-        let mut faulted_any = false;
-        for loss_p in std::iter::once(1.0f64).chain(std::iter::repeat(0.5f64).take(CRASH_FUZZ_PROB_SEEDS)) {
-            let faulted = crash_fuzz_recovery_case(case_idx, fault_n, loss_p, base, extra);
-            case_idx += 1;
-            faulted_any |= faulted;
-        }
-        if faulted_any {
-            any_faulted = true;
-        } else {
-            break;
-        }
-    }
-    assert!(
-        any_faulted,
-        "the recovery fuzzer never injected a fault — recovery did no mutating IO (vacuous)"
-    );
 }
 
 /// What this test checks: if one checkpoint makes a unique-index delete durable in the B-tree
@@ -14434,18 +13846,23 @@ fn test_global_header_regression_would_lose_committed_user_version() {
 }
 
 // ===========================================================================
-// Model-based testing: replay Quint-generated traces against the real engine.
+// Model-based crash fuzzing: Quint generates the sequences, the adapter crashes
+// every IO of every step.
 //
 // `docs/internals/mvcc/checkpoint.qnt` specifies the checkpoint durability
 // contract; `mbt_gen.py` exports diverse event sequences from it into
 // `mbt_traces.mbt` (committed alongside this file). Each line is
 // `<action> <committed-id>...` — the committed set the spec expects AFTER that
-// step. This adapter replays the actions against a CrashIO-backed engine and
-// asserts the engine's visible rows equal the spec's committed set at every
-// step — the observable form of the spec's `recoverySafe` invariant. The value
-// over the per-IO crash fuzzers: Quint generates interleaved sequences of
-// commit / checkpoint / crash-during-checkpoint that the linear fuzzers never
-// produce.
+// step. The adapter replays each trace and, at every step, crashes the engine at
+// every mutating IO of that step's operation (commit / checkpoint) under strict
+// and probabilistic durability, plus crashes recovery itself; after each crash it
+// reopens and asserts the recovered visible rows match the spec's `committed`
+// set (atomic for an in-flight commit), with no duplication and integrity intact
+// — the observable form of the spec's `recoverySafe` invariant.
+//
+// This is the Quint-driven replacement for the hand-written crash fuzzers: the
+// spec supplies the sequences (previously specified manually) and the per-IO
+// crash enumeration supplies the thoroughness.
 // ===========================================================================
 
 /// One step of a replayed Quint trace: the action and the committed-id set the
@@ -14478,103 +13895,376 @@ fn parse_mbt_traces(text: &str) -> Vec<Vec<MbtStep>> {
     traces
 }
 
-/// Replay one trace against a CrashIO-backed engine, asserting visible == spec
-/// committed after every step.
-fn mbt_replay_trace(trace_idx: usize, steps: &[MbtStep]) {
-    use super::crash_io::CrashIO;
-    use rand::SeedableRng;
+/// Aggregated crash outcomes across an MBT run, used for the non-vacuity guards.
+#[derive(Default)]
+struct MbtAgg {
+    /// A fault was actually injected at least once (the IO-fault machinery bit).
+    any_faulted: bool,
+    /// Un-fsynced pages dropped under strict (loss_p = 1.0) crashes.
+    strict_lost: usize,
+    /// Un-fsynced pages retained under probabilistic (loss_p = 0.5) crashes —
+    /// the path that can surface double-apply / duplication.
+    prob_retained: usize,
+}
 
-    let path = format!("/mbt_{trace_idx}.db");
-    let crash_io: Arc<CrashIO> = Arc::new(CrashIO::new());
-    let mut db =
-        Database::open_file(crash_io.clone(), &path).expect("mbt: initial open failed");
-    let mut conn = db.connect().unwrap();
-    conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
-    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
-
-    let mut rng = ChaCha8Rng::seed_from_u64(0xABCD_0000 + trace_idx as u64);
-    let mut prev: Vec<i64> = Vec::new();
-    let mut crash_counter: i64 = 0;
-
-    for (step_i, step) in steps.iter().enumerate() {
-        let ctx = format!("trace {trace_idx} step {step_i} action={}", step.action);
-        match step.action.as_str() {
-            "init" => {}
-            "commit" => {
-                let new_ids: Vec<i64> = step
-                    .committed
-                    .iter()
-                    .filter(|id| !prev.contains(id))
-                    .copied()
-                    .collect();
-                assert_eq!(
-                    new_ids.len(),
-                    1,
-                    "[{ctx}] commit must add exactly one id (prev={prev:?}, now={:?})",
-                    step.committed
-                );
-                conn.execute(&format!("INSERT INTO t VALUES ({})", new_ids[0]))
-                    .unwrap_or_else(|e| panic!("[{ctx}] insert failed: {e:?}"));
-            }
-            "checkpointComplete" => {
-                conn.checkpoint(CheckpointMode::Passive {
-                    upper_bound_inclusive: None,
-                })
-                .unwrap_or_else(|e| panic!("[{ctx}] checkpoint failed: {e:?}"));
-            }
-            "crashDuringTruncation" => {
-                // Crash the checkpoint mid-flight at a varying IO, then reopen.
-                // Any crash point must still recover the committed set; we vary
-                // the point across crash steps for coverage.
-                crash_counter += 1;
-                let fault_n = (crash_counter % 8) + 1;
-                crash_io.arm_fault_at_io(fault_n);
-                let _ = conn.checkpoint(CheckpointMode::Passive {
-                    upper_bound_inclusive: None,
-                });
-                crash_io.disarm_fault();
-                crash_io.crash(0.5, &mut rng);
-                drop(conn);
-                drop(db);
-                db = Database::open_file(crash_io.clone(), &path)
-                    .unwrap_or_else(|e| panic!("[{ctx}] reopen failed (recovery brick): {e:?}"));
-                conn = db
-                    .connect()
-                    .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect failed: {e:?}"));
-            }
-            other => panic!("[{ctx}] unknown action {other}"),
+impl MbtAgg {
+    fn add(&mut self, loss_p: f64, s: super::crash_io::CrashStats) {
+        if loss_p == 1.0 {
+            self.strict_lost += s.pages_lost;
+        } else {
+            self.prob_retained += s.pages_retained;
         }
-
-        // Oracle: the engine's visible rows must equal the spec's committed set.
-        let rows = get_rows(&conn, "SELECT id FROM t ORDER BY id");
-        let visible: Vec<i64> = rows.iter().map(|r| r[0].as_int().unwrap()).collect();
-        let mut expected = step.committed.clone();
-        expected.sort();
-        assert_eq!(
-            visible, expected,
-            "[{ctx}] visible rows diverge from the Quint spec's committed set"
-        );
-        prev = step.committed.clone();
     }
 }
 
-/// Model-based test: replay every Quint-generated trace from `mbt_traces.mbt`
-/// against the engine. Asserts the engine matches the spec (visible == committed
-/// after each step) and that the traces actually exercise crashes (non-vacuous).
+/// loss probabilities per crash case: one strict (lose all un-fsynced) plus a few
+/// probabilistic (un-fsynced may survive — the duplication-surfacing model).
+fn mbt_loss_probs(prob_seeds: usize) -> impl Iterator<Item = f64> {
+    std::iter::once(1.0f64).chain(std::iter::repeat(0.5f64).take(prob_seeds))
+}
+
+/// Build the on-disk state produced by replaying trace `steps[0..upto]` for real
+/// (no crash) on a fresh CrashIO-backed database, and return the open database.
+/// Schema matches the crash fuzzers (a table + secondary index) so
+/// `integrity_check` can catch table/index divergence after recovery.
+fn mbt_build_prefix(
+    path: &str,
+    crash_io: &Arc<super::crash_io::CrashIO>,
+    steps: &[MbtStep],
+    upto: usize,
+) -> Arc<Database> {
+    let db = Database::open_file(crash_io.clone(), path)
+        .unwrap_or_else(|e| panic!("[mbt prefix] open failed: {e:?}"));
+    {
+        let conn = db.connect().unwrap();
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE INDEX idx_v ON t(v)").unwrap();
+        let mut prev: Vec<i64> = Vec::new();
+        for step in steps.iter().take(upto) {
+            match step.action.as_str() {
+                "init" => {}
+                "commit" => {
+                    let id = *step
+                        .committed
+                        .iter()
+                        .find(|id| !prev.contains(id))
+                        .expect("commit step must add exactly one id");
+                    conn.execute(&format!("INSERT INTO t VALUES ({id}, 'v{id}')"))
+                        .unwrap();
+                }
+                "checkpointComplete" | "crashDuringTruncation" => {
+                    conn.checkpoint(CheckpointMode::Passive {
+                        upper_bound_inclusive: None,
+                    })
+                    .unwrap();
+                }
+                other => panic!("[mbt prefix] unknown action {other}"),
+            }
+            prev = step.committed.clone();
+        }
+    }
+    db
+}
+
+/// Visible row ids, sorted (the observable form of the spec's `committed` set).
+fn mbt_visible_ids(conn: &Arc<crate::Connection>) -> Vec<i64> {
+    get_rows(conn, "SELECT id FROM t ORDER BY id")
+        .iter()
+        .map(|r| r[0].as_int().unwrap())
+        .collect()
+}
+
+/// `count(*)` matches the row count (no duplication) and `integrity_check` is ok
+/// (no table/index divergence) after recovery.
+fn mbt_assert_consistent(conn: &Arc<crate::Connection>, n_rows: usize, ctx: &str) {
+    let cnt = get_rows(conn, "SELECT count(*) FROM t");
+    assert_eq!(
+        cnt[0][0].as_int().unwrap() as usize,
+        n_rows,
+        "[{ctx}] count(*) disagrees with row scan — duplicated rows?"
+    );
+    let ic = get_rows(conn, "PRAGMA integrity_check");
+    assert_eq!(
+        ic[0][0].to_string(),
+        "ok",
+        "[{ctx}] integrity_check failed (table/index divergence?): {ic:?}"
+    );
+}
+
+/// Crash-test the `commit` at `step_i`: for every IO of the in-flight INSERT
+/// (× loss probabilities), build the prefix fresh, crash the INSERT at that IO,
+/// apply the durability crash, reopen, and assert recovery is **atomic** — the
+/// visible set is exactly the pre-commit set or the post-commit set, never
+/// partial — plus no duplication / integrity ok. Subsumes the commit-path fuzzer
+/// (the in-flight commit after a checkpoint is the header-fused-with-first-frame
+/// write), but driven by a Quint-generated prefix.
+fn mbt_crash_test_commit(
+    trace_idx: usize,
+    steps: &[MbtStep],
+    step_i: usize,
+    new_id: i64,
+    prev_committed: &[i64],
+    prob_seeds: usize,
+    case_seed: &mut u64,
+    agg: &mut MbtAgg,
+) {
+    use rand::SeedableRng;
+    let mut before = prev_committed.to_vec();
+    before.sort();
+    let mut after = before.clone();
+    after.push(new_id);
+    after.sort();
+
+    for fault_n in 1..=64i64 {
+        let mut faulted_any = false;
+        for loss_p in mbt_loss_probs(prob_seeds) {
+            let ci = *case_seed;
+            *case_seed += 1;
+            let ctx = format!(
+                "trace {trace_idx} step {step_i} commit id={new_id} fault_n={fault_n} loss_p={loss_p} case={ci}"
+            );
+            let path = format!("/mbt_commit_{ci}.db");
+            let crash_io = Arc::new(super::crash_io::CrashIO::new());
+            let db = mbt_build_prefix(&path, &crash_io, steps, step_i);
+            let conn = db
+                .connect()
+                .unwrap_or_else(|e| panic!("[{ctx}] connect: {e:?}"));
+
+            crash_io.arm_fault_at_io(fault_n);
+            let res = conn.execute(&format!("INSERT INTO t VALUES ({new_id}, 'v{new_id}')"));
+            crash_io.disarm_fault();
+            faulted_any |= res.is_err();
+
+            let mut rng = rand::rngs::StdRng::seed_from_u64(ci);
+            agg.add(loss_p, crash_io.crash(loss_p, &mut rng));
+            drop(conn);
+            drop(db);
+
+            let db2 = Database::open_file(crash_io.clone(), &path)
+                .unwrap_or_else(|e| panic!("[{ctx}] reopen: {e:?}"));
+            let conn2 = db2
+                .connect()
+                .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect: {e:?}"));
+            let visible = mbt_visible_ids(&conn2);
+            assert!(
+                visible == before || visible == after,
+                "[{ctx}] commit not atomic on recovery: visible={visible:?}, expected {before:?} or {after:?}"
+            );
+            mbt_assert_consistent(&conn2, visible.len(), &ctx);
+        }
+        if faulted_any {
+            agg.any_faulted = true;
+        } else {
+            break; // fault_n exceeded the commit's mutating-IO count
+        }
+    }
+}
+
+/// Crash-test the `checkpoint` at `step_i`: for every IO of the checkpoint
+/// (× loss probabilities), build the prefix fresh, crash the checkpoint at that
+/// IO, apply the durability crash, reopen, and assert recovery reconstructs
+/// **exactly** the committed set (a checkpoint never changes what is committed)
+/// plus no duplication / integrity ok. Subsumes both checkpoint fuzzers (the
+/// per-IO one reaches the `commit_tx` frame-write -> WAL-fsync window the coarse
+/// yield points cannot), driven by a Quint-generated prefix.
+fn mbt_crash_test_checkpoint(
+    trace_idx: usize,
+    steps: &[MbtStep],
+    step_i: usize,
+    committed: &[i64],
+    prob_seeds: usize,
+    case_seed: &mut u64,
+    agg: &mut MbtAgg,
+) {
+    use rand::SeedableRng;
+    let mut expected = committed.to_vec();
+    expected.sort();
+
+    for fault_n in 1..=256i64 {
+        let mut faulted_any = false;
+        for loss_p in mbt_loss_probs(prob_seeds) {
+            let ci = *case_seed;
+            *case_seed += 1;
+            let ctx = format!(
+                "trace {trace_idx} step {step_i} checkpoint fault_n={fault_n} loss_p={loss_p} case={ci}"
+            );
+            let path = format!("/mbt_ckpt_{ci}.db");
+            let crash_io = Arc::new(super::crash_io::CrashIO::new());
+            let db = mbt_build_prefix(&path, &crash_io, steps, step_i);
+            let conn = db
+                .connect()
+                .unwrap_or_else(|e| panic!("[{ctx}] connect: {e:?}"));
+
+            crash_io.arm_fault_at_io(fault_n);
+            let res = conn.checkpoint(CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            });
+            crash_io.disarm_fault();
+            faulted_any |= res.is_err();
+
+            let mut rng = rand::rngs::StdRng::seed_from_u64(ci);
+            agg.add(loss_p, crash_io.crash(loss_p, &mut rng));
+            drop(conn);
+            drop(db);
+
+            let db2 = Database::open_file(crash_io.clone(), &path)
+                .unwrap_or_else(|e| panic!("[{ctx}] reopen: {e:?}"));
+            let conn2 = db2
+                .connect()
+                .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect: {e:?}"));
+            let visible = mbt_visible_ids(&conn2);
+            assert_eq!(
+                visible, expected,
+                "[{ctx}] checkpoint crash lost/duplicated committed data"
+            );
+            mbt_assert_consistent(&conn2, visible.len(), &ctx);
+        }
+        if faulted_any {
+            agg.any_faulted = true;
+        } else {
+            break; // fault_n exceeded the checkpoint's mutating-IO count
+        }
+    }
+}
+
+/// Crash-test **recovery itself** on the full trace: replay the whole sequence to
+/// a recovery-requiring on-disk state, then reopen with a fault armed at every
+/// recovery IO so recovery aborts mid-flight, apply the durability crash, reopen
+/// again cleanly, and assert recovery converges to exactly the committed set.
+/// Subsumes the recovery-path fuzzer; conversion-proof (faults at the IO layer,
+/// so it holds whether recovery is `io.block` or async).
+fn mbt_crash_test_recovery(
+    trace_idx: usize,
+    steps: &[MbtStep],
+    committed: &[i64],
+    prob_seeds: usize,
+    case_seed: &mut u64,
+    agg: &mut MbtAgg,
+) {
+    use rand::SeedableRng;
+    let mut expected = committed.to_vec();
+    expected.sort();
+
+    for fault_n in 1..=256i64 {
+        let mut faulted_any = false;
+        for loss_p in mbt_loss_probs(prob_seeds) {
+            let ci = *case_seed;
+            *case_seed += 1;
+            let ctx = format!(
+                "trace {trace_idx} recovery fault_n={fault_n} loss_p={loss_p} case={ci}"
+            );
+            let path = format!("/mbt_recovery_{ci}.db");
+            let crash_io = Arc::new(super::crash_io::CrashIO::new());
+            // Full sequence to a state that needs recovery work on reopen.
+            drop(mbt_build_prefix(&path, &crash_io, steps, steps.len()));
+
+            // Reopen #1: recovery runs during open and aborts at its fault_n-th IO.
+            crash_io.arm_fault_at_io(fault_n);
+            faulted_any |= Database::open_file(crash_io.clone(), &path).is_err();
+            crash_io.disarm_fault();
+
+            let mut rng = rand::rngs::StdRng::seed_from_u64(ci);
+            agg.add(loss_p, crash_io.crash(loss_p, &mut rng));
+
+            // Reopen #2 clean: recovery must converge to the committed set.
+            let db2 = Database::open_file(crash_io.clone(), &path)
+                .unwrap_or_else(|e| panic!("[{ctx}] second reopen: {e:?}"));
+            let conn2 = db2
+                .connect()
+                .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect: {e:?}"));
+            let visible = mbt_visible_ids(&conn2);
+            assert_eq!(
+                visible, expected,
+                "[{ctx}] recovery did not converge to the committed set"
+            );
+            mbt_assert_consistent(&conn2, visible.len(), &ctx);
+        }
+        if faulted_any {
+            agg.any_faulted = true;
+        } else {
+            break; // fault_n exceeded recovery's mutating-IO count
+        }
+    }
+}
+
+/// Model-based crash fuzzer: Quint (`checkpoint.qnt` via `mbt_gen.py`) generates
+/// diverse commit / checkpoint sequences into `mbt_traces.mbt`; this replays each
+/// and, at every step, crashes the engine at **every mutating IO** of that step's
+/// operation (commit / checkpoint) under strict + probabilistic durability, plus
+/// crashes recovery itself on the full sequence. After each crash it reopens and
+/// asserts the recovered, visible rows match the spec's `committed` set (atomic
+/// for an in-flight commit) with no duplication and integrity intact — the
+/// observable form of the spec's `recoverySafe` invariant.
+///
+/// This is the single Quint-driven replacement for the hand-written crash
+/// fuzzers: the spec supplies the sequences (the part that used to be specified
+/// manually) and the per-IO crash enumeration supplies the thoroughness.
 #[test]
 fn test_mbt_checkpoint_traces_match_spec() {
     let traces = parse_mbt_traces(include_str!("mbt_traces.mbt"));
-    assert!(traces.len() >= 5, "expected several MBT traces, got {}", traces.len());
-    let mut total_crash_steps = 0usize;
-    for (i, trace) in traces.iter().enumerate() {
-        total_crash_steps += trace
-            .iter()
-            .filter(|s| s.action == "crashDuringTruncation")
-            .count();
-        mbt_replay_trace(i, trace);
-    }
     assert!(
-        total_crash_steps > 0,
-        "MBT traces contained no crash steps — not exercising the recovery contract"
+        traces.len() >= 5,
+        "expected several MBT traces, got {}",
+        traces.len()
+    );
+    const PROB_SEEDS: usize = 1;
+    let mut agg = MbtAgg::default();
+    let mut case_seed = 0u64;
+
+    for (i, trace) in traces.iter().enumerate() {
+        let mut prev: Vec<i64> = Vec::new();
+        for (step_i, step) in trace.iter().enumerate() {
+            match step.action.as_str() {
+                "init" => {}
+                "commit" => {
+                    let new_id = *step
+                        .committed
+                        .iter()
+                        .find(|id| !prev.contains(id))
+                        .expect("commit step must add exactly one id");
+                    mbt_crash_test_commit(
+                        i, trace, step_i, new_id, &prev, PROB_SEEDS, &mut case_seed, &mut agg,
+                    );
+                }
+                "checkpointComplete" | "crashDuringTruncation" => {
+                    mbt_crash_test_checkpoint(
+                        i,
+                        trace,
+                        step_i,
+                        &step.committed,
+                        PROB_SEEDS,
+                        &mut case_seed,
+                        &mut agg,
+                    );
+                }
+                other => panic!("trace {i} step {step_i}: unknown action {other}"),
+            }
+            prev = step.committed.clone();
+        }
+        if let Some(last) = trace.last() {
+            mbt_crash_test_recovery(
+                i,
+                trace,
+                &last.committed,
+                PROB_SEEDS,
+                &mut case_seed,
+                &mut agg,
+            );
+        }
+    }
+
+    // Teeth guards: the fuzzer is only meaningful if faults actually fired, if
+    // strict crashes actually dropped un-fsynced pages, and if probabilistic
+    // crashes actually retained some (the duplication path).
+    assert!(agg.any_faulted, "MBT never injected an IO fault — vacuous");
+    assert!(
+        agg.strict_lost > 0,
+        "strict crashes never dropped an un-fsynced page — vacuous"
+    );
+    assert!(
+        agg.prob_retained > 0,
+        "probabilistic crashes never retained an un-fsynced page — duplication path untested"
     );
 }

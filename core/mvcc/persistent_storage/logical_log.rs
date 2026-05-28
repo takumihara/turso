@@ -136,10 +136,7 @@
 //! 2. commit pager transaction (data + metadata row in same WAL txn);
 //! 3. checkpoint WAL pages into DB file;
 //! 4. fsync DB file (unless `SyncMode::Off`);
-//! 5. truncate logical log to the header size `LOG_HDR_SIZE` — reclaims frame
-//!    space but keeps page 0 (the durable header) so the lazily-(re)written
-//!    header can never be left a hole on a crash; regenerates salt in memory;
-//!    the refreshed header is written with the next commit's first frame;
+//! 5. truncate logical log to 0 (regenerates salt in memory; header written with next frame);
 //! 6. fsync logical log (unless `SyncMode::Off`);
 //! 7. truncate WAL last.
 //!
@@ -814,33 +811,12 @@ impl LogicalLog {
         self.pending_running_crc = None;
         self.header = Some(header);
 
-        // Truncate to the header size (`LOG_HDR_SIZE`) rather than 0, so page 0 —
-        // which holds the 56-byte log header — is never physically removed. We
-        // still reclaim all the frame space; we just keep the header page.
-        //
-        // Why this matters for crash-safety: the header is (re)written lazily,
-        // fused with the next commit's first frame in a single pwrite (see
-        // `frame_and_pwrite_tx`, `is_first_write`). If page 0 had been zeroed,
-        // a crash during that fused write — or before it ran at all — could
-        // leave page 0 absent/torn, which recovery reads as an invalid header
-        // and fails closed even though the WAL holds all committed data (a
-        // pre-existing gap, surfaced by the crash fuzzer). Keeping a durable
-        // header at page 0 means the fused first-write always has a valid header
-        // to fall back to on a crash (live = new header, durable = the one we
-        // keep here — never a hole). The regenerated salt invalidates the
-        // now-dropped frames. `offset` stays 0 so the next commit takes the
-        // first-write path and refreshes the header in place.
-        //
-        // For a never-written (empty, 0-byte) log there is no header to
-        // preserve, so `min` truncates it to 0 as before.
-        let current_size = self.file.size()?;
-        let target = current_size.min(LOG_HDR_SIZE as u64);
         let completion = Completion::new_trunc(move |result| {
             if let Err(err) = result {
                 tracing::error!("logical_log_truncate failed: {}", err);
             }
         });
-        let c = self.file.truncate(target, completion)?;
+        let c = self.file.truncate(0, completion)?;
         self.offset = 0;
         Ok(c)
     }

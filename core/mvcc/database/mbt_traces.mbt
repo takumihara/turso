@@ -15,10 +15,6 @@ commit 1 2 3 4 5 6
 commit 1 2 3 4 5 6 7
 checkpointComplete 1 2 3 4 5 6 7
 commit 1 2 3 4 5 6 7 8
-commit 1 2 3 4 5 6 7 8 9
-crashDuringTruncation 1 2 3 4 5 6 7 8 9
-commit 1 2 3 4 5 6 7 8 9 10
-commit 1 2 3 4 5 6 7 8 9 10 11
 TRACE
 init
 commit 1
@@ -33,10 +29,6 @@ crashDuringTruncation 1 2 3 4 5 6
 commit 1 2 3 4 5 6 7
 checkpointComplete 1 2 3 4 5 6 7
 commit 1 2 3 4 5 6 7 8
-checkpointComplete 1 2 3 4 5 6 7 8
-commit 1 2 3 4 5 6 7 8 9
-crashDuringTruncation 1 2 3 4 5 6 7 8 9
-commit 1 2 3 4 5 6 7 8 9 10
 TRACE
 init
 commit 1
@@ -51,10 +43,6 @@ commit 1 2 3 4 5 6
 commit 1 2 3 4 5 6 7
 checkpointComplete 1 2 3 4 5 6 7
 commit 1 2 3 4 5 6 7 8
-checkpointComplete 1 2 3 4 5 6 7 8
-commit 1 2 3 4 5 6 7 8 9
-commit 1 2 3 4 5 6 7 8 9 10
-crashDuringTruncation 1 2 3 4 5 6 7 8 9 10
 TRACE
 init
 commit 1
@@ -69,10 +57,6 @@ commit 1 2 3 4 5 6
 checkpointComplete 1 2 3 4 5 6
 commit 1 2 3 4 5 6 7
 commit 1 2 3 4 5 6 7 8
-crashDuringTruncation 1 2 3 4 5 6 7 8
-commit 1 2 3 4 5 6 7 8 9
-commit 1 2 3 4 5 6 7 8 9 10
-crashDuringTruncation 1 2 3 4 5 6 7 8 9 10
 TRACE
 init
 commit 1
@@ -87,10 +71,6 @@ commit 1 2 3 4 5 6
 checkpointComplete 1 2 3 4 5 6
 commit 1 2 3 4 5 6 7
 checkpointComplete 1 2 3 4 5 6 7
-commit 1 2 3 4 5 6 7 8
-crashDuringTruncation 1 2 3 4 5 6 7 8
-commit 1 2 3 4 5 6 7 8 9
-commit 1 2 3 4 5 6 7 8 9 10
 TRACE
 init
 commit 1
@@ -105,10 +85,6 @@ commit 1 2 3 4 5 6 7
 checkpointComplete 1 2 3 4 5 6 7
 commit 1 2 3 4 5 6 7 8
 checkpointComplete 1 2 3 4 5 6 7 8
-commit 1 2 3 4 5 6 7 8 9
-commit 1 2 3 4 5 6 7 8 9 10
-crashDuringTruncation 1 2 3 4 5 6 7 8 9 10
-commit 1 2 3 4 5 6 7 8 9 10 11
 TRACE
 init
 commit 1
@@ -123,10 +99,6 @@ checkpointComplete 1 2 3 4 5
 commit 1 2 3 4 5 6
 commit 1 2 3 4 5 6 7
 crashDuringTruncation 1 2 3 4 5 6 7
-commit 1 2 3 4 5 6 7 8
-commit 1 2 3 4 5 6 7 8 9
-crashDuringTruncation 1 2 3 4 5 6 7 8 9
-commit 1 2 3 4 5 6 7 8 9 10
 TRACE
 init
 commit 1
@@ -141,79 +113,3 @@ checkpointComplete 1 2 3 4 5
 commit 1 2 3 4 5 6
 checkpointComplete 1 2 3 4 5 6
 commit 1 2 3 4 5 6 7
-crashDuringTruncation 1 2 3 4 5 6 7
-commit 1 2 3 4 5 6 7 8
-commit 1 2 3 4 5 6 7 8 9
-checkpointComplete 1 2 3 4 5 6 7 8 9
-TRACE
-init
-commit 1
-crashDuringTruncation 1
-commit 1 2
-commit 1 2 3
-crashDuringTruncation 1 2 3
-commit 1 2 3 4
-commit 1 2 3 4 5
-commit 1 2 3 4 5 6
-checkpointComplete 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
-checkpointComplete 1 2 3 4 5 6 7
-commit 1 2 3 4 5 6 7 8
-commit 1 2 3 4 5 6 7 8 9
-crashDuringTruncation 1 2 3 4 5 6 7 8 9
-commit 1 2 3 4 5 6 7 8 9 10
-crashDuringTruncation 1 2 3 4 5 6 7 8 9 10
-TRACE
-init
-commit 1
-checkpointComplete 1
-commit 1 2
-checkpointComplete 1 2
-commit 1 2 3
-commit 1 2 3 4
-commit 1 2 3 4 5
-checkpointComplete 1 2 3 4 5
-commit 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
-crashDuringTruncation 1 2 3 4 5 6 7
-commit 1 2 3 4 5 6 7 8
-commit 1 2 3 4 5 6 7 8 9
-crashDuringTruncation 1 2 3 4 5 6 7 8 9
-commit 1 2 3 4 5 6 7 8 9 10
-checkpointComplete 1 2 3 4 5 6 7 8 9 10
-TRACE
-init
-commit 1
-commit 1 2
-checkpointComplete 1 2
-commit 1 2 3
-commit 1 2 3 4
-crashDuringTruncation 1 2 3 4
-commit 1 2 3 4 5
-checkpointComplete 1 2 3 4 5
-commit 1 2 3 4 5 6
-checkpointComplete 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
-crashDuringTruncation 1 2 3 4 5 6 7
-commit 1 2 3 4 5 6 7 8
-commit 1 2 3 4 5 6 7 8 9
-checkpointComplete 1 2 3 4 5 6 7 8 9
-commit 1 2 3 4 5 6 7 8 9 10
-TRACE
-init
-commit 1
-commit 1 2
-commit 1 2 3
-crashDuringTruncation 1 2 3
-commit 1 2 3 4
-commit 1 2 3 4 5
-commit 1 2 3 4 5 6
-checkpointComplete 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
-checkpointComplete 1 2 3 4 5 6 7
-commit 1 2 3 4 5 6 7 8
-commit 1 2 3 4 5 6 7 8 9
-crashDuringTruncation 1 2 3 4 5 6 7 8 9
-commit 1 2 3 4 5 6 7 8 9 10
-crashDuringTruncation 1 2 3 4 5 6 7 8 9 10
-commit 1 2 3 4 5 6 7 8 9 10 11

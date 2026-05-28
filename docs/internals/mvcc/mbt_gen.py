@@ -23,8 +23,8 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPEC = os.path.join(HERE, "checkpoint.qnt")
 OUT = os.path.normpath(os.path.join(HERE, "../../../core/mvcc/database/mbt_traces.mbt"))
-SEEDS = list(range(1, 13))
-MAX_STEPS = 16
+SEEDS = list(range(1, 9))
+MAX_STEPS = 12
 
 
 def ints_of(set_val):
