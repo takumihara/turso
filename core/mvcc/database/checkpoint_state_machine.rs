@@ -270,6 +270,12 @@ pub struct CheckpointStateMachine<Clock: LogicalClock> {
     /// double-publishing (which would, e.g., fail on the already-taken
     /// staged header).
     markers_published: bool,
+    /// Re-entrancy guard for TakeLock: set once the targeted GC has run and
+    /// the blocking_checkpoint_lock has been released. Everything after this
+    /// point (the Passive WAL->DB backfill, DB fsync, logical-log + WAL
+    /// truncation) runs unlocked, so readers and writers are no longer
+    /// blocked by the checkpoint.
+    gc_and_unlock_done: bool,
 }
 
 #[cfg(any(test, injected_yields))]
@@ -489,6 +495,7 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
             pending_root_page_allocations: HashMap::default(),
             lock_commit_done: false,
             markers_published: false,
+            gc_and_unlock_done: false,
         }
     }
 
@@ -931,14 +938,28 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
         self.mvstore.storage.truncate()
     }
 
-    /// Perform a TRUNCATE checkpoint on the WAL
+    /// Perform a PASSIVE checkpoint on the WAL (WAL->DB backfill).
     fn checkpoint_wal(&self) -> Result<IOResult<CheckpointResult>> {
         let Some(wal) = &self.pager.wal else {
             panic!("No WAL to checkpoint");
         };
+        // Passive: backfill up to the safe frame WITHOUT WAL writer
+        // exclusivity, so it does not fight concurrent workers' WAL read
+        // marks the way TRUNCATE does. Runs UNLOCKED (blocking_checkpoint_lock
+        // released in TakeLock after the marker flip + targeted GC). The WAL
+        // is NOT reset here; it resets via restart-on-write.
+        //
+        // KNOWN LIMITATION: this leaves the WAL non-empty as a normal steady
+        // state, which the current restart path
+        // (maybe_complete_interrupted_checkpoint) misreads as an interrupted
+        // checkpoint and rejects with
+        // `WAL has committed frames but logical log header is missing`. So
+        // this does NOT survive a restart yet — the recovery model must be
+        // taught that a non-empty WAL is normal (read persistent_tx_ts_max
+        // from mvcc_meta instead of requiring the logical-log header).
         match wal.checkpoint(
             &self.pager,
-            CheckpointMode::Truncate {
+            CheckpointMode::Passive {
                 upper_bound_inclusive: None,
             },
         )? {
@@ -1350,12 +1371,17 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                     CheckpointYieldPoint::AfterDurableBoundaryAdvanced
                 );
 
-                if self.stop_after_flush {
-                    // Flush-only path: GC MvStore versions whose durable copy
-                    // is now in WAL frames, release the blocking lock, and
-                    // jump to Finalize. The WAL is intentionally left
-                    // non-empty so a subsequent reader exercising the
-                    // MvccLazyCursor must consult pager.read_page → WAL.
+                // Targeted GC under the lock, then RELEASE the lock. This is
+                // the end of the locked region for ALL paths. Everything after
+                // this — the Passive WAL->DB backfill, the DB fsync, and the
+                // logical-log + WAL truncation — runs unlocked, so concurrent
+                // readers and writers are no longer blocked by the checkpoint.
+                // The lock now covers only: commit_tx (the WAL commit frame) +
+                // the in-memory marker flip + this targeted GC.
+                if !self.gc_and_unlock_done {
+                    // Idempotent for the has-pager-work path (already set in
+                    // the marker block); required for the empty-write_set
+                    // backfill-only path that skipped that block.
                     self.mvstore
                         .durable_txid_max
                         .store(self.durable_txid_max_new, Ordering::SeqCst);
@@ -1367,10 +1393,15 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                     // per-chain locking + lazy SkipMap removal (it never does
                     // the TOCTOU-prone SkipMap remove that
                     // gc_checkpointed_versions does), so it is safe to run
-                    // concurrently with readers and writers. Keeping it off
-                    // the lock avoids holding the lock across an O(total_rows)
-                    // scan.
+                    // concurrently with readers and writers.
                     self.mvstore.drop_unused_row_versions();
+                    self.gc_and_unlock_done = true;
+                }
+
+                if self.stop_after_flush {
+                    // Flush-only path: leave the WAL non-empty (no backfill),
+                    // so a subsequent reader exercising MvccLazyCursor must
+                    // consult pager.read_page → WAL.
                     self.checkpoint_result = Some(CheckpointResult::default());
                     self.flush_completed = true;
                     self.state = CheckpointState::Finalize;
@@ -2021,49 +2052,30 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
             CheckpointState::TruncateWal => {
                 inject_transition_failure!(self, CheckpointYieldPoint::AfterFsyncLogicalLog);
                 inject_transition_yield!(self, CheckpointYieldPoint::AfterFsyncLogicalLog);
-                // Truncate WAL file after DB file is safely synced.
-                // This must be done explicitly because MVCC calls wal.checkpoint() directly,
-                // bypassing the pager's TruncateWalFile phase.
-                let Some(wal) = &self.pager.wal else {
-                    panic!("No WAL to truncate");
-                };
-                let checkpoint_result = self
-                    .checkpoint_result
-                    .as_mut()
-                    .expect("checkpoint_result should be set");
-                match wal.truncate_wal(checkpoint_result, self.pager.get_sync_type())? {
-                    IOResult::Done(()) => {
-                        // State advanced before the yield so a resume lands in
-                        // Finalize rather than re-truncating the WAL.
-                        self.state = CheckpointState::Finalize;
-                        inject_transition_failure!(self, CheckpointYieldPoint::AfterTruncateWal);
-                        inject_transition_yield!(self, CheckpointYieldPoint::AfterTruncateWal);
-                        Ok(TransitionResult::Continue)
-                    }
-                    IOResult::IO(io) => Ok(TransitionResult::Io(io)),
-                }
+                // No explicit WAL truncation under Passive: the backfill above
+                // does NOT reset the WAL's max_frame, so zeroing the WAL file
+                // here would orphan max_frame past an empty file
+                // (ShortReadWalFrame). The WAL resets via restart-on-write.
+                self.state = CheckpointState::Finalize;
+                inject_transition_failure!(self, CheckpointYieldPoint::AfterTruncateWal);
+                inject_transition_yield!(self, CheckpointYieldPoint::AfterTruncateWal);
+                Ok(TransitionResult::Continue)
             }
 
             CheckpointState::Finalize => {
-                tracing::debug!("Releasing blocking checkpoint lock");
                 turso_assert!(
                     !self.has_pending_root_publication(),
                     "checkpoint finalized after pager writes without publishing schema changes"
                 );
+                // The marker flip, targeted GC, and blocking_checkpoint_lock
+                // release all happened in TakeLock; the backfill/sync/truncate
+                // that followed ran unlocked. Finalize only releases the
+                // single-orchestrator gate and returns the result.
+                turso_assert!(
+                    !self.lock_states.blocking_checkpoint_lock_held,
+                    "blocking_checkpoint_lock should already be released by TakeLock before Finalize"
+                );
 
-                if !self.flush_completed {
-                    self.mvstore
-                        .durable_txid_max
-                        .store(self.durable_txid_max_new, Ordering::SeqCst);
-                    self.gc_checkpointed_versions();
-                    self.checkpoint_lock.unlock();
-                    self.lock_states.blocking_checkpoint_lock_held = false;
-                    // Full-store reclamation runs WITHOUT the reader-blocking
-                    // lock — see the note in the stop_after_flush path. Safe
-                    // to run concurrently; keeps the O(total_rows) scan off
-                    // the lock.
-                    self.mvstore.drop_unused_row_versions();
-                }
                 // Release the single-orchestrator gate AFTER unlocking
                 // blocking_checkpoint_lock so the next checkpoint can take the
                 // lock cleanly. Drop is the safety net for error paths.
