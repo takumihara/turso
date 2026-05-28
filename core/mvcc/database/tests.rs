@@ -14432,3 +14432,149 @@ fn test_global_header_regression_would_lose_committed_user_version() {
         "older out-of-order FinalizeCommit regressed committed PRAGMA user_version"
     );
 }
+
+// ===========================================================================
+// Model-based testing: replay Quint-generated traces against the real engine.
+//
+// `docs/internals/mvcc/checkpoint.qnt` specifies the checkpoint durability
+// contract; `mbt_gen.py` exports diverse event sequences from it into
+// `mbt_traces.mbt` (committed alongside this file). Each line is
+// `<action> <committed-id>...` — the committed set the spec expects AFTER that
+// step. This adapter replays the actions against a CrashIO-backed engine and
+// asserts the engine's visible rows equal the spec's committed set at every
+// step — the observable form of the spec's `recoverySafe` invariant. The value
+// over the per-IO crash fuzzers: Quint generates interleaved sequences of
+// commit / checkpoint / crash-during-checkpoint that the linear fuzzers never
+// produce.
+// ===========================================================================
+
+/// One step of a replayed Quint trace: the action and the committed-id set the
+/// spec expects to be visible after it.
+struct MbtStep {
+    action: String,
+    committed: Vec<i64>,
+}
+
+/// Parse `mbt_traces.mbt` into a list of traces (each a list of steps).
+fn parse_mbt_traces(text: &str) -> Vec<Vec<MbtStep>> {
+    let mut traces: Vec<Vec<MbtStep>> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "TRACE" {
+            traces.push(Vec::new());
+            continue;
+        }
+        let mut toks = line.split_whitespace();
+        let action = toks.next().expect("trace line missing action").to_string();
+        let committed = toks.map(|t| t.parse::<i64>().expect("bad committed id")).collect();
+        traces
+            .last_mut()
+            .expect("trace step before any TRACE marker")
+            .push(MbtStep { action, committed });
+    }
+    traces
+}
+
+/// Replay one trace against a CrashIO-backed engine, asserting visible == spec
+/// committed after every step.
+fn mbt_replay_trace(trace_idx: usize, steps: &[MbtStep]) {
+    use super::crash_io::CrashIO;
+    use rand::SeedableRng;
+
+    let path = format!("/mbt_{trace_idx}.db");
+    let crash_io: Arc<CrashIO> = Arc::new(CrashIO::new());
+    let mut db =
+        Database::open_file(crash_io.clone(), &path).expect("mbt: initial open failed");
+    let mut conn = db.connect().unwrap();
+    conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
+
+    let mut rng = ChaCha8Rng::seed_from_u64(0xABCD_0000 + trace_idx as u64);
+    let mut prev: Vec<i64> = Vec::new();
+    let mut crash_counter: i64 = 0;
+
+    for (step_i, step) in steps.iter().enumerate() {
+        let ctx = format!("trace {trace_idx} step {step_i} action={}", step.action);
+        match step.action.as_str() {
+            "init" => {}
+            "commit" => {
+                let new_ids: Vec<i64> = step
+                    .committed
+                    .iter()
+                    .filter(|id| !prev.contains(id))
+                    .copied()
+                    .collect();
+                assert_eq!(
+                    new_ids.len(),
+                    1,
+                    "[{ctx}] commit must add exactly one id (prev={prev:?}, now={:?})",
+                    step.committed
+                );
+                conn.execute(&format!("INSERT INTO t VALUES ({})", new_ids[0]))
+                    .unwrap_or_else(|e| panic!("[{ctx}] insert failed: {e:?}"));
+            }
+            "checkpointComplete" => {
+                conn.checkpoint(CheckpointMode::Passive {
+                    upper_bound_inclusive: None,
+                })
+                .unwrap_or_else(|e| panic!("[{ctx}] checkpoint failed: {e:?}"));
+            }
+            "crashDuringTruncation" => {
+                // Crash the checkpoint mid-flight at a varying IO, then reopen.
+                // Any crash point must still recover the committed set; we vary
+                // the point across crash steps for coverage.
+                crash_counter += 1;
+                let fault_n = (crash_counter % 8) + 1;
+                crash_io.arm_fault_at_io(fault_n);
+                let _ = conn.checkpoint(CheckpointMode::Passive {
+                    upper_bound_inclusive: None,
+                });
+                crash_io.disarm_fault();
+                crash_io.crash(0.5, &mut rng);
+                drop(conn);
+                drop(db);
+                db = Database::open_file(crash_io.clone(), &path)
+                    .unwrap_or_else(|e| panic!("[{ctx}] reopen failed (recovery brick): {e:?}"));
+                conn = db
+                    .connect()
+                    .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect failed: {e:?}"));
+            }
+            other => panic!("[{ctx}] unknown action {other}"),
+        }
+
+        // Oracle: the engine's visible rows must equal the spec's committed set.
+        let rows = get_rows(&conn, "SELECT id FROM t ORDER BY id");
+        let visible: Vec<i64> = rows.iter().map(|r| r[0].as_int().unwrap()).collect();
+        let mut expected = step.committed.clone();
+        expected.sort();
+        assert_eq!(
+            visible, expected,
+            "[{ctx}] visible rows diverge from the Quint spec's committed set"
+        );
+        prev = step.committed.clone();
+    }
+}
+
+/// Model-based test: replay every Quint-generated trace from `mbt_traces.mbt`
+/// against the engine. Asserts the engine matches the spec (visible == committed
+/// after each step) and that the traces actually exercise crashes (non-vacuous).
+#[test]
+fn test_mbt_checkpoint_traces_match_spec() {
+    let traces = parse_mbt_traces(include_str!("mbt_traces.mbt"));
+    assert!(traces.len() >= 5, "expected several MBT traces, got {}", traces.len());
+    let mut total_crash_steps = 0usize;
+    for (i, trace) in traces.iter().enumerate() {
+        total_crash_steps += trace
+            .iter()
+            .filter(|s| s.action == "crashDuringTruncation")
+            .count();
+        mbt_replay_trace(i, trace);
+    }
+    assert!(
+        total_crash_steps > 0,
+        "MBT traces contained no crash steps — not exercising the recovery contract"
+    );
+}
