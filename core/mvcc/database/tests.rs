@@ -1618,8 +1618,8 @@ fn test_checkpoint_truncates_wal_last() {
             );
             assert_eq!(
                 mvcc_store.get_logical_log_file().size().unwrap(),
-                0,
-                "logical log should be truncated to 0"
+                crate::mvcc::persistent_storage::logical_log::LOG_HDR_SIZE as u64,
+                "logical log should be reclaimed to the header (page 0 kept for crash-safety)"
             );
         }
 
@@ -1640,8 +1640,8 @@ fn test_checkpoint_truncates_wal_last() {
     assert_eq!(final_wal_len, 0);
     assert_eq!(
         mvcc_store.get_logical_log_file().size().unwrap(),
-        0,
-        "logical log should be truncated to 0 after checkpoint"
+        crate::mvcc::persistent_storage::logical_log::LOG_HDR_SIZE as u64,
+        "logical log should be reclaimed to the header after checkpoint (page 0 kept for crash-safety)"
     );
 }
 
@@ -1987,8 +1987,8 @@ fn test_empty_log_recovery_loads_checkpoint_watermark() {
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         assert_eq!(
             mvcc_store.get_logical_log_file().size().unwrap(),
-            0,
-            "logical log should be truncated to 0 after checkpoint"
+            crate::mvcc::persistent_storage::logical_log::LOG_HDR_SIZE as u64,
+            "logical log should be reclaimed to the header after checkpoint (page 0 kept for crash-safety)"
         );
         let meta = get_rows(
             &conn,
@@ -3397,9 +3397,11 @@ fn test_checkpoint_fault_at_every_point_preserves_data() {
 /// Recovery must reconstruct the full committed row set from whatever durable
 /// state exists. Under Passive the WAL is never truncated, so it stays the
 /// authoritative source at every interruption point: an interruption before
-/// logical-log truncation recovers via startup case 1 (log header still valid
-/// — backfill WAL + boundary, replay nothing past the boundary), and one after
-/// recovers via case 2 (log truncated to 0 / NoLog + committed WAL frames).
+/// logical-log truncation recovers via startup case 1 (the original log header
+/// is still valid), and one after recovers via case 1 as well (the log is
+/// truncated to a fresh 56-byte header — page 0 is always kept — so it presents
+/// a valid header with no replayable frames + committed WAL frames). A genuine
+/// case 2 (NoLog + committed WAL) now only arises from a deleted log.
 /// Distinct from `test_checkpoint_concurrent_read_correct_at_every_yield_point`,
 /// which restarts only after the checkpoint *completes*; this one restarts
 /// while it is still in-flight. No randomization, no timing dependence.
@@ -3475,6 +3477,169 @@ fn test_passive_checkpoint_interrupted_at_every_yield_point_recovers() {
         exhaustive_assert_complete(&after_restart, &format!("{ctx} post-interrupt-restart"));
         after_restart.close().unwrap();
     }
+}
+
+/// One case of the crash fuzzer: build a fresh CrashIO-backed MVCC database,
+/// commit `n` rows, drive a Passive checkpoint until it freezes at `point`,
+/// then simulate a power-loss crash (each un-fsynced page lost with probability
+/// `loss_p`), reopen, and assert recovery reconstructs EXACTLY the committed
+/// row set — no loss (every committed row present) and no duplication (no extra
+/// rows / index entries). `loss_p` is seeded deterministically off `case_idx`,
+/// so a failure reproduces from the same `(case_idx, point, loss_p)`.
+///
+/// Unlike the PlatformIO-backed restart tests, CrashIO models fsync-gated
+/// durability: a plain reopen would see un-fsynced writes, but `crash()` drops
+/// them, so this exercises the real "did we fsync before we relied on it"
+/// invariants. The probabilistic (`loss_p < 1.0`) survival of un-fsynced pages
+/// is what can produce data living in two durable places at once (e.g. a WAL
+/// backfill frame AND its source logical-log frame) — the integrity_check +
+/// exact-count assertions catch any double-apply.
+fn crash_fuzz_case(
+    case_idx: u64,
+    point: CheckpointYieldPoint,
+    loss_p: f64,
+    n: i64,
+) -> super::crash_io::CrashStats {
+    use super::crash_io::CrashIO;
+    use rand::SeedableRng;
+
+    let ctx = format!("case={case_idx} {point:?} loss_p={loss_p}");
+    let path = format!("/crash_fuzz_{case_idx}.db");
+    // CrashIO::file_id returns Err, so these opens bypass the global
+    // DATABASE_MANAGER (no cross-test races, every open re-bootstraps).
+    let crash_io: Arc<CrashIO> = Arc::new(CrashIO::new());
+
+    let db = Database::open_file(crash_io.clone(), &path)
+        .unwrap_or_else(|e| panic!("[{ctx}] open failed: {e:?}"));
+    {
+        let conn = db.connect().unwrap();
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE INDEX idx_v ON t(v)").unwrap();
+        for i in 1..=n {
+            conn.execute(&format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+                .unwrap();
+        }
+
+        let mvstore = db.get_mv_store().clone().unwrap();
+        let injector = FixedYieldInjector::new([point.point()]);
+        conn.set_yield_injector(Some(injector.clone()));
+        let pager = conn.pager.load().clone();
+        let mut sm = CheckpointStateMachine::new(
+            pager.clone(),
+            mvstore,
+            conn.clone(),
+            true,
+            conn.get_sync_mode(),
+            CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            },
+        );
+        for _ in 0..200_000 {
+            match sm.step(&()) {
+                Ok(TransitionResult::Continue) => {}
+                Ok(TransitionResult::Done(_)) => break,
+                Ok(TransitionResult::Io(io)) => {
+                    if injector.is_empty() {
+                        break; // frozen exactly at `point` — crash here
+                    }
+                    io.wait(pager.io.as_ref())
+                        .unwrap_or_else(|e| panic!("[{ctx}] io.wait failed: {e:?}"));
+                }
+                Err(_) => break, // checkpoint erred at `point` — crash here too
+            }
+        }
+        // True crash: drop the SM WITHOUT cleanup_after_external_io_error, so no
+        // graceful rollback runs — recovery must reconstruct from the on-disk
+        // image alone. conn drops at the end of this scope.
+        drop(sm);
+        conn.set_yield_injector(None);
+    }
+
+    // Power-loss: each un-fsynced page is lost with probability `loss_p`.
+    let mut rng = rand::rngs::StdRng::seed_from_u64(case_idx);
+    let stats = crash_io.crash(loss_p, &mut rng);
+    drop(db);
+
+    // Reopen from the crashed image; `connect()` runs MVCC recovery. The old
+    // Database was dropped above and CrashIO bypasses the registry, so this is a
+    // genuinely fresh open that re-bootstraps from the on-disk image.
+    let db2 = Database::open_file(crash_io.clone(), &path)
+        .unwrap_or_else(|e| panic!("[{ctx}] reopen failed: {e:?}"));
+    let conn2 = db2
+        .connect()
+        .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect failed: {e:?}"));
+
+    let rows = get_rows(&conn2, "SELECT id, v FROM t ORDER BY id");
+    assert_eq!(
+        rows.len() as i64,
+        n,
+        "[{ctx}] expected {n} rows, got {} (data loss or duplication)",
+        rows.len()
+    );
+    for (i, row) in rows.iter().enumerate() {
+        let id = (i as i64) + 1;
+        assert_eq!(row[0].as_int().unwrap(), id, "[{ctx}] row id");
+        assert_eq!(row[1].to_string(), format!("v{id}"), "[{ctx}] row v");
+    }
+    let cnt = get_rows(&conn2, "SELECT count(*) FROM t");
+    assert_eq!(
+        cnt[0][0].as_int().unwrap(),
+        n,
+        "[{ctx}] count(*) mismatch — duplicated rows?"
+    );
+    let ic = get_rows(&conn2, "PRAGMA integrity_check");
+    assert_eq!(
+        ic[0][0].to_string(),
+        "ok",
+        "[{ctx}] integrity_check failed (index/table divergence?): {ic:?}"
+    );
+    stats
+}
+
+/// Crash fuzzer: for every checkpoint yield point, under both a strict crash
+/// (loss_p = 1.0, all un-fsynced data lost) and a probabilistic crash
+/// (loss_p = 0.5, un-fsynced data may survive — the duplication-surfacing
+/// model), across a few seeds, crash a Passive checkpoint mid-flight on a
+/// CrashIO-backed database and assert recovery reconstructs exactly the
+/// committed row set. Deterministic per `(seed, point, loss_p)`.
+#[test]
+fn test_checkpoint_crash_fuzz_recovers_exact_set() {
+    use strum::IntoEnumIterator;
+
+    let n = 8i64;
+    let mut case_idx = 0u64;
+    let mut total = super::crash_io::CrashStats::default();
+    let mut strict_lost = 0usize;
+    let mut prob_retained = 0usize;
+    for _seed in 0..3u64 {
+        for point in CheckpointYieldPoint::iter() {
+            for &loss_p in &[1.0f64, 0.5] {
+                let s = crash_fuzz_case(case_idx, point, loss_p, n);
+                total.pages_lost += s.pages_lost;
+                total.pages_retained += s.pages_retained;
+                if loss_p == 1.0 {
+                    strict_lost += s.pages_lost;
+                } else {
+                    prob_retained += s.pages_retained;
+                }
+                case_idx += 1;
+            }
+        }
+    }
+    // Teeth guards: the fuzzer is only meaningful if the crashes actually drop
+    // un-fsynced data (otherwise every reopen is a clean restart), and if the
+    // probabilistic model actually retains some un-fsynced data (otherwise it
+    // never exercises the duplication path).
+    assert!(
+        strict_lost > 0,
+        "strict crashes (loss_p=1.0) never dropped any un-fsynced page — fuzzer is vacuous (total={total:?})"
+    );
+    assert!(
+        prob_retained > 0,
+        "probabilistic crashes (loss_p=0.5) never retained any un-fsynced page — duplication path untested (total={total:?})"
+    );
 }
 
 /// What this test checks: if one checkpoint makes a unique-index delete durable in the B-tree

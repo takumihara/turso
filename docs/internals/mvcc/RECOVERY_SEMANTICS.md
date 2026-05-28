@@ -80,7 +80,16 @@ published keeps the WAL→DB backfill off the path of concurrent readers/writers
    reset the WAL); explicit `Truncate`/`Restart` backfill all frames with
    exclusivity and reset the WAL.
 8. Fsync DB file (unless `SyncMode::Off`).
-9. Truncate logical log to 0 (salt regenerated in memory; header written with next frame).
+9. Truncate logical log to the header size `LOG_HDR_SIZE` (not 0): reclaim the
+   frame space but **keep page 0** so it always holds a durable valid header.
+   The header is (re)written lazily, fused with the next commit's first frame;
+   zeroing the file would make page 0 absent, so a crash during that fused
+   write could leave a torn/invalid header — which recovery reads as corruption
+   and fails closed even though the WAL holds all committed data. Keeping page 0
+   means that fused write can always fall back to a valid durable header on a
+   crash. Salt regenerated in memory (invalidates the dropped frames). This is a
+   pre-existing crash-safety gap (present on `main`), not specific to the
+   non-blocking checkpoint.
 10. Fsync logical log (unless `SyncMode::Off`).
 11. Truncate WAL file — **only under `Truncate`/`Restart`** (`should_restart_log()`).
     Under `Passive` this is a pass-through: the backfill did not reset
