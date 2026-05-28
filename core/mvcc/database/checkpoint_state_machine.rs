@@ -74,12 +74,60 @@ pub enum CheckpointState {
     Finalize,
 }
 
+/// Every resumable boundary in the checkpoint pipeline. The variants are in
+/// execution order. Tests enumerate them (via `strum::IntoEnumIterator`) to
+/// deterministically pause / fail at *every* point and assert that committed
+/// data stays correct and complete — so correctness never depends on lucky
+/// timing.
+///
+/// "(unlocked)" points run before `blocking_checkpoint_lock` is held, so a
+/// concurrent reader can run there. "(locked)" points run with the lock held,
+/// so a concurrent reader's `BEGIN` returns Busy — for those, the data
+/// assertion is made once the checkpoint releases the lock.
 #[cfg(any(test, injected_yields))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum_macros::EnumCount)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, strum_macros::EnumCount, strum_macros::EnumIter,
+)]
 #[repr(u8)]
 pub(crate) enum CheckpointYieldPoint {
+    /// (unlocked) PrepareCheckpoint done: gate claimed, write_set + index
+    /// write_set collected, durable_txid_max_new computed, mvcc_meta staged.
+    /// Nothing written to the pager yet.
+    AfterPrepare,
+    /// (unlocked) BeginPagerTxn done: pager read+write tx open, zero rows
+    /// written to the B-tree.
+    AfterBeginPagerTxn,
+    /// (unlocked) Exactly one table row has been written into the pager cache
+    /// (partial B-tree write) — exercises reads while the B-tree is half-built.
+    AfterFirstTableRow,
+    /// (unlocked) All table rows written into the pager cache.
+    AfterTableRows,
+    /// (unlocked) All index rows written into the pager cache.
+    AfterIndexRows,
+    /// (unlocked) CommitPagerTxn done: page-1 header staged in the dirty
+    /// cache. No WAL commit frame yet.
+    AfterStageHeader,
+    /// (unlocked) TakeLock entry, before acquiring `blocking_checkpoint_lock`.
     BeforeAcquireLock,
+    /// (locked) Lock acquired, before the pager commit. Nothing visible yet.
+    AfterAcquireLock,
+    /// (locked) pager.commit_tx done: WAL commit frame written, write tx
+    /// ended. In-memory markers NOT yet published.
+    AfterPagerCommit,
+    /// (locked) Markers published: durable_txid_max bumped, global_header
+    /// replaced, schema roots published, root_page allocations drained.
+    /// GC has not run yet.
     AfterDurableBoundaryAdvanced,
+    /// (locked) WAL frames backfilled into the DB file.
+    AfterCheckpointWal,
+    /// (locked) DB file fsynced.
+    AfterSyncDbFile,
+    /// (locked) Logical log truncated to 0.
+    AfterTruncateLogicalLog,
+    /// (locked) Logical log fsynced.
+    AfterFsyncLogicalLog,
+    /// (locked) WAL truncated. About to GC + unlock in Finalize.
+    AfterTruncateWal,
 }
 
 #[cfg(any(test, injected_yields))]
@@ -213,6 +261,15 @@ pub struct CheckpointStateMachine<Clock: LogicalClock> {
     /// `blocking_checkpoint_lock.write()` in TakeLock, alongside the other
     /// marker publications.
     pending_root_page_allocations: HashMap<MVTableId, u64>,
+    /// Re-entrancy guard for TakeLock: set once pager.commit_tx has completed
+    /// (WAL commit frame written). Lets a yield between commit and marker
+    /// publication re-enter TakeLock without re-committing.
+    lock_commit_done: bool,
+    /// Re-entrancy guard for TakeLock: set once the in-memory markers have
+    /// been published. Lets a yield after publication re-enter without
+    /// double-publishing (which would, e.g., fail on the already-taken
+    /// staged header).
+    markers_published: bool,
 }
 
 #[cfg(any(test, injected_yields))]
@@ -430,6 +487,8 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
             stop_after_flush: false,
             flush_completed: false,
             pending_root_page_allocations: HashMap::default(),
+            lock_commit_done: false,
+            markers_published: false,
         }
     }
 
@@ -1199,25 +1258,37 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                 Ok(TransitionResult::Continue)
             }
             CheckpointState::TakeLock => {
+                // This state is re-entrant across yields. The three phases
+                // (acquire lock / pager commit / marker publish) are each
+                // guarded by a flag so a yield between them can resume
+                // without redoing the prior phase. The lock is held across
+                // all three; it is released only in Finalize (or the
+                // stop_after_flush early-exit, or the error path).
+                inject_transition_failure!(self, CheckpointYieldPoint::BeforeAcquireLock);
                 inject_transition_yield!(self, CheckpointYieldPoint::BeforeAcquireLock);
-                tracing::debug!("Acquiring blocking checkpoint lock");
-                let locked = self.checkpoint_lock.write();
-                if !locked {
-                    // No other checkpoint is running (the in-progress gate
-                    // serialises that). The only other writer that can hold
-                    // a conflicting lock here is VACUUM. Returning Busy
-                    // propagates through `step()` to
-                    // `cleanup_after_external_io_error`, which calls
-                    // `pager.rollback_tx` — that drops the dirty pages,
-                    // rolls the WAL coordination back to its pre-checkpoint
-                    // max_frame (uncommitted frames sit in the WAL file as
-                    // junk until overwritten, invisible to recovery), and
-                    // hands the freelist back to its pre-checkpoint state.
-                    // Auto-checkpoint callers swallow this Busy; user-facing
-                    // callers surface it.
-                    return Err(crate::LimboError::Busy);
+                if !self.lock_states.blocking_checkpoint_lock_held {
+                    tracing::debug!("Acquiring blocking checkpoint lock");
+                    let locked = self.checkpoint_lock.write();
+                    if !locked {
+                        // No other checkpoint is running (the in-progress gate
+                        // serialises that). The only other writer that can hold
+                        // a conflicting lock here is VACUUM. Returning Busy
+                        // propagates through `step()` to
+                        // `cleanup_after_external_io_error`, which calls
+                        // `pager.rollback_tx` — that drops the dirty pages,
+                        // rolls the WAL coordination back to its pre-checkpoint
+                        // max_frame (uncommitted frames sit in the WAL file as
+                        // junk until overwritten, invisible to recovery), and
+                        // hands the freelist back to its pre-checkpoint state.
+                        // Auto-checkpoint callers swallow this Busy; user-facing
+                        // callers surface it.
+                        return Err(crate::LimboError::Busy);
+                    }
+                    self.lock_states.blocking_checkpoint_lock_held = true;
                 }
-                self.lock_states.blocking_checkpoint_lock_held = true;
+
+                inject_transition_failure!(self, CheckpointYieldPoint::AfterAcquireLock);
+                inject_transition_yield!(self, CheckpointYieldPoint::AfterAcquireLock);
 
                 // We hold the lock — now publish the checkpoint atomically.
                 // The pager tx is still alive: WriteRow's dirty pages, the
@@ -1232,7 +1303,8 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                 // Empty write_set / index_write_set means CommitPagerTxn was
                 // skipped (PrepareCheckpoint transitioned directly to TakeLock),
                 // so there is no pager tx to commit either.
-                if !self.write_set.is_empty() || !self.index_write_set.is_empty() {
+                let has_pager_work = !self.write_set.is_empty() || !self.index_write_set.is_empty();
+                if has_pager_work && !self.lock_commit_done {
                     let commit_result = self
                         .pager
                         .commit_tx(&self.connection, self.update_transaction_state)?;
@@ -1242,7 +1314,13 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                     }
                     self.lock_states.pager_read_tx = false;
                     self.lock_states.pager_write_tx = false;
+                    self.lock_commit_done = true;
+                }
 
+                inject_transition_failure!(self, CheckpointYieldPoint::AfterPagerCommit);
+                inject_transition_yield!(self, CheckpointYieldPoint::AfterPagerCommit);
+
+                if has_pager_work && !self.markers_published {
                     // Drain the staged root_page allocations into MvStore
                     // BEFORE publish_checkpointed_schema_roots, which reads
                     // `table_id_to_rootpage` to translate still-negative
@@ -1261,6 +1339,7 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                     })?;
                     self.mvstore.global_header.write().replace(header);
                     self.publish_checkpointed_schema_roots();
+                    self.markers_published = true;
                 }
                 inject_transition_failure!(
                     self,
@@ -1294,6 +1373,8 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                 Ok(TransitionResult::Continue)
             }
             CheckpointState::BeginPagerTxn => {
+                inject_transition_failure!(self, CheckpointYieldPoint::AfterPrepare);
+                inject_transition_yield!(self, CheckpointYieldPoint::AfterPrepare);
                 tracing::debug!("Beginning pager transaction");
                 // Start a pager transaction to write committed versions to B-tree
                 let read_tx_active = self
@@ -1329,7 +1410,22 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                 let write_set_index = *write_set_index;
                 let requires_seek = *requires_seek;
 
+                // write_set_index == 0: pager write tx open, no row written.
+                // write_set_index == 1: exactly one table row written (partial
+                // B-tree). Both are re-entrant: the yield is before this
+                // index's row is processed.
+                #[cfg(any(test, injected_yields))]
+                if write_set_index == 0 {
+                    inject_transition_failure!(self, CheckpointYieldPoint::AfterBeginPagerTxn);
+                    inject_transition_yield!(self, CheckpointYieldPoint::AfterBeginPagerTxn);
+                } else if write_set_index == 1 {
+                    inject_transition_failure!(self, CheckpointYieldPoint::AfterFirstTableRow);
+                    inject_transition_yield!(self, CheckpointYieldPoint::AfterFirstTableRow);
+                }
+
                 if !self.has_more_rows(write_set_index) {
+                    inject_transition_failure!(self, CheckpointYieldPoint::AfterTableRows);
+                    inject_transition_yield!(self, CheckpointYieldPoint::AfterTableRows);
                     // Done writing all table rows, now process index rows
                     if self.index_write_set.is_empty() {
                         // No index rows to write, skip to commit
@@ -1651,6 +1747,8 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                 let requires_seek = *requires_seek;
 
                 if index_write_set_index >= self.index_write_set.len() {
+                    inject_transition_failure!(self, CheckpointYieldPoint::AfterIndexRows);
+                    inject_transition_yield!(self, CheckpointYieldPoint::AfterIndexRows);
                     // Done writing all index rows
                     self.state = CheckpointState::CommitPagerTxn;
                     return Ok(TransitionResult::Continue);
@@ -1820,11 +1918,15 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                 // the rollback path in cleanup_after_external_io_error knows
                 // to roll us back if anything between here and TakeLock's
                 // commit fails.
+                inject_transition_failure!(self, CheckpointYieldPoint::AfterStageHeader);
+                inject_transition_yield!(self, CheckpointYieldPoint::AfterStageHeader);
                 self.state = CheckpointState::TakeLock;
                 Ok(TransitionResult::Continue)
             }
 
             CheckpointState::TruncateLogicalLog => {
+                inject_transition_failure!(self, CheckpointYieldPoint::AfterSyncDbFile);
+                inject_transition_yield!(self, CheckpointYieldPoint::AfterSyncDbFile);
                 tracing::debug!("Truncating logical log file");
                 let c = self.truncate_logical_log()?;
                 self.state = CheckpointState::FsyncLogicalLog;
@@ -1837,6 +1939,8 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
             }
 
             CheckpointState::FsyncLogicalLog => {
+                inject_transition_failure!(self, CheckpointYieldPoint::AfterTruncateLogicalLog);
+                inject_transition_yield!(self, CheckpointYieldPoint::AfterTruncateLogicalLog);
                 // Skip fsync when synchronous mode is off
                 if self.sync_mode == SyncMode::Off {
                     tracing::debug!("Skipping fsync of logical log file (synchronous=off)");
@@ -1859,7 +1963,11 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                 match self.checkpoint_wal()? {
                     IOResult::Done(result) => {
                         self.checkpoint_result = Some(result);
+                        // State advanced before the yield so a resume lands in
+                        // SyncDbFile rather than re-running the backfill.
                         self.state = CheckpointState::SyncDbFile;
+                        inject_transition_failure!(self, CheckpointYieldPoint::AfterCheckpointWal);
+                        inject_transition_yield!(self, CheckpointYieldPoint::AfterCheckpointWal);
                         Ok(TransitionResult::Continue)
                     }
                     IOResult::IO(io) => Ok(TransitionResult::Io(io)),
@@ -1903,6 +2011,8 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
             }
 
             CheckpointState::TruncateWal => {
+                inject_transition_failure!(self, CheckpointYieldPoint::AfterFsyncLogicalLog);
+                inject_transition_yield!(self, CheckpointYieldPoint::AfterFsyncLogicalLog);
                 // Truncate WAL file after DB file is safely synced.
                 // This must be done explicitly because MVCC calls wal.checkpoint() directly,
                 // bypassing the pager's TruncateWalFile phase.
@@ -1915,7 +2025,11 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                     .expect("checkpoint_result should be set");
                 match wal.truncate_wal(checkpoint_result, self.pager.get_sync_type())? {
                     IOResult::Done(()) => {
+                        // State advanced before the yield so a resume lands in
+                        // Finalize rather than re-truncating the WAL.
                         self.state = CheckpointState::Finalize;
+                        inject_transition_failure!(self, CheckpointYieldPoint::AfterTruncateWal);
+                        inject_transition_yield!(self, CheckpointYieldPoint::AfterTruncateWal);
                         Ok(TransitionResult::Continue)
                     }
                     IOResult::IO(io) => Ok(TransitionResult::Io(io)),

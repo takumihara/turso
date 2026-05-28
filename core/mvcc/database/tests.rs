@@ -3003,6 +3003,264 @@ fn test_concurrent_checkpoint_request_serializes_via_gate() {
     assert_eq!(&integrity[0][0].to_string(), "ok");
 }
 
+// ---------------------------------------------------------------------------
+// Exhaustive checkpoint correctness: read-at-every-yield + fault-at-every-point
+//
+// These two tests deterministically pause / fail the checkpoint at EVERY
+// yield point in `CheckpointYieldPoint` (enumerated via strum), and assert
+// that committed data stays correct and complete. The goal is to prove
+// correctness does not depend on lucky timing: at no point in the pipeline
+// can a concurrent reader (or a post-failure / post-restart reader) see
+// missing, partial, or wrong data.
+// ---------------------------------------------------------------------------
+
+/// Number of rows checkpointed in a prior pass (live in the B-tree).
+const EXHAUSTIVE_BASE_ROWS: i64 = 3;
+/// Number of rows committed but NOT yet checkpointed (live in MvStore) when
+/// the checkpoint under test runs. >= 2 so the per-row WriteRow yield points
+/// (`AfterFirstTableRow`) are reachable.
+const EXHAUSTIVE_EXTRA_ROWS: i64 = 4;
+
+fn exhaustive_expected_rows() -> Vec<(i64, String)> {
+    (1..=EXHAUSTIVE_BASE_ROWS + EXHAUSTIVE_EXTRA_ROWS)
+        .map(|i| (i, format!("v{i}")))
+        .collect()
+}
+
+/// Set up a file-backed MVCC db with `EXHAUSTIVE_BASE_ROWS` already
+/// checkpointed into the B-tree and `EXHAUSTIVE_EXTRA_ROWS` committed but
+/// still in MvStore. The returned connection has the extra rows pending a
+/// checkpoint. An index is created so the index-row checkpoint states are
+/// exercised too.
+fn exhaustive_setup() -> MvccTestDbNoConn {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let setup = db.connect();
+    setup
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    setup.execute("CREATE INDEX idx_v ON t(v)").unwrap();
+    for i in 1..=EXHAUSTIVE_BASE_ROWS {
+        setup
+            .execute(&format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+            .unwrap();
+    }
+    // Push the base rows + schema into the B-tree, empty the WAL + log.
+    setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    // Commit the extra rows; they live in MvStore until the checkpoint under
+    // test flushes them.
+    for i in EXHAUSTIVE_BASE_ROWS + 1..=EXHAUSTIVE_BASE_ROWS + EXHAUSTIVE_EXTRA_ROWS {
+        setup
+            .execute(&format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+            .unwrap();
+    }
+    setup.close().unwrap();
+    db
+}
+
+/// Read `SELECT id, v FROM t ORDER BY id` on `conn`. Returns the rows, or
+/// `Err(Busy)` if a held checkpoint lock blocks the read transaction.
+fn exhaustive_try_read(conn: &Arc<Connection>) -> Result<Vec<(i64, String)>, LimboError> {
+    let mut stmt = conn.prepare("SELECT id, v FROM t ORDER BY id")?;
+    let rows = stmt.run_collect_rows()?;
+    Ok(rows
+        .into_iter()
+        .map(|vals| {
+            let id = vals[0].as_int().expect("id is integer");
+            let v = match &vals[1] {
+                Value::Text(t) => t.as_str().to_string(),
+                other => panic!("v column should be text, got {other:?}"),
+            };
+            (id, v)
+        })
+        .collect())
+}
+
+/// Assert a successful read returns exactly the expected rows — correct and
+/// complete, in order.
+fn exhaustive_assert_complete(conn: &Arc<Connection>, ctx: &str) {
+    let rows = exhaustive_try_read(conn)
+        .unwrap_or_else(|e| panic!("[{ctx}] read should succeed, got {e:?}"));
+    assert_eq!(
+        rows,
+        exhaustive_expected_rows(),
+        "[{ctx}] read returned wrong or incomplete data"
+    );
+}
+
+/// For EVERY checkpoint yield point: drive a checkpoint until it pauses at
+/// that point, then on a separate connection assert a concurrent reader sees
+/// correct + complete data (or Busy if the blocking lock is held — never
+/// partial/wrong). Resume to completion and assert again. Restart the
+/// database and assert again. No randomization, no timing dependence.
+#[test]
+fn test_checkpoint_concurrent_read_correct_at_every_yield_point() {
+    use strum::IntoEnumIterator;
+
+    for yield_point in CheckpointYieldPoint::iter() {
+        let ctx = format!("{yield_point:?}");
+        let mut db = exhaustive_setup();
+
+        // Scope all Arc-holding state (state machine, pager, mvstore, conns)
+        // so they drop before `db.restart()` reopens the file.
+        {
+            let mvstore = db.get_mvcc_store();
+            let ckpt_conn = db.connect();
+            let reader_conn = db.connect();
+
+            let injector = FixedYieldInjector::new([yield_point.point()]);
+            ckpt_conn.set_yield_injector(Some(injector.clone()));
+
+            let pager = ckpt_conn.pager.load().clone();
+            let mut sm = CheckpointStateMachine::new(
+                pager.clone(),
+                mvstore.clone(),
+                ckpt_conn.clone(),
+                true,
+                ckpt_conn.get_sync_mode(),
+            );
+
+            // Drive the checkpoint. The instant the injector fires (becomes
+            // empty), the state machine is frozen exactly at `yield_point` —
+            // run the concurrent reader before resuming.
+            let mut ran_concurrent_read = false;
+            let mut finished = false;
+            for _ in 0..200_000 {
+                match sm.step(&()) {
+                    Ok(TransitionResult::Continue) => {}
+                    Ok(TransitionResult::Done(_)) => {
+                        finished = true;
+                        break;
+                    }
+                    Ok(TransitionResult::Io(io)) => {
+                        if !ran_concurrent_read && injector.is_empty() {
+                            ran_concurrent_read = true;
+                            match exhaustive_try_read(&reader_conn) {
+                                Ok(rows) => assert_eq!(
+                                    rows,
+                                    exhaustive_expected_rows(),
+                                    "[{ctx}] concurrent reader at yield point saw wrong/incomplete data"
+                                ),
+                                Err(LimboError::Busy) | Err(LimboError::BusySnapshot) => {
+                                    // Acceptable: a held checkpoint lock blocks
+                                    // the reader's BEGIN. The point is it never
+                                    // sees partial/wrong data, only "try again".
+                                }
+                                Err(e) => {
+                                    panic!("[{ctx}] concurrent read failed unexpectedly: {e:?}")
+                                }
+                            }
+                        }
+                        io.wait(pager.io.as_ref())
+                            .unwrap_or_else(|e| panic!("[{ctx}] io.wait failed: {e:?}"));
+                    }
+                    Err(e) => panic!("[{ctx}] checkpoint step failed: {e:?}"),
+                }
+            }
+            assert!(finished, "[{ctx}] checkpoint did not finish");
+            // Coverage guard: every point in this workload must actually be
+            // reached, otherwise the iteration silently tests nothing.
+            assert!(
+                ran_concurrent_read && injector.is_empty(),
+                "[{ctx}] yield point was never reached — the iteration did not pause here, so this point is untested"
+            );
+
+            // After the checkpoint completes, the reader MUST see everything.
+            exhaustive_assert_complete(&reader_conn, &format!("{ctx} post-complete"));
+
+            ckpt_conn.close().unwrap();
+            reader_conn.close().unwrap();
+        }
+
+        // Restart the database and assert recovery sees everything too.
+        db.restart();
+        let after_restart = db.connect();
+        exhaustive_assert_complete(&after_restart, &format!("{ctx} post-restart"));
+        after_restart.close().unwrap();
+    }
+}
+
+/// For EVERY checkpoint yield point: inject a synthetic failure there, run the
+/// checkpoint (expect it to fail or be a no-op), and assert the committed data
+/// is still fully readable. Then run a clean checkpoint to completion and
+/// assert again, and restart and assert again. Finds any point where a
+/// mid-checkpoint failure loses or corrupts committed data.
+#[test]
+fn test_checkpoint_fault_at_every_point_preserves_data() {
+    use strum::IntoEnumIterator;
+
+    for fault_point in CheckpointYieldPoint::iter() {
+        let ctx = format!("{fault_point:?}");
+        let mut db = exhaustive_setup();
+
+        // Scope Arc-holding state so it drops before `db.restart()`.
+        {
+            let mvstore = db.get_mvcc_store();
+            let ckpt_conn = db.connect();
+
+            let failure = FixedFailureInjector::new([(
+                fault_point.point(),
+                LimboError::TxError(format!("synthetic checkpoint failure at {ctx}")),
+            )]);
+            ckpt_conn.set_failure_injector(Some(failure.clone()));
+
+            // Run the checkpoint to completion-or-failure via the direct state
+            // machine. A failure at `fault_point` surfaces as Err; some points
+            // may not be reached for this workload (e.g. no schema changes),
+            // in which case the checkpoint simply succeeds.
+            let pager = ckpt_conn.pager.load().clone();
+            let mut sm = CheckpointStateMachine::new(
+                pager.clone(),
+                mvstore.clone(),
+                ckpt_conn.clone(),
+                true,
+                ckpt_conn.get_sync_mode(),
+            );
+            for _ in 0..200_000 {
+                match sm.step(&()) {
+                    Ok(TransitionResult::Continue) => {}
+                    Ok(TransitionResult::Done(_)) => break,
+                    Ok(TransitionResult::Io(io)) => {
+                        io.wait(pager.io.as_ref())
+                            .unwrap_or_else(|e| panic!("[{ctx}] io.wait failed: {e:?}"));
+                    }
+                    Err(_) => {
+                        // step() already ran cleanup_after_external_io_error
+                        // before returning Err.
+                        break;
+                    }
+                }
+            }
+            drop(sm);
+            // Coverage guard: every fault point in this workload must actually
+            // be reached and fire, otherwise the iteration tests nothing.
+            assert!(
+                failure.is_empty(),
+                "[{ctx}] fault point was never reached — fault did not fire, so this point is untested"
+            );
+            ckpt_conn.set_failure_injector(None);
+
+            // The committed data must survive the failed/aborted checkpoint.
+            exhaustive_assert_complete(&ckpt_conn, &format!("{ctx} post-fault"));
+
+            // A clean checkpoint must now succeed and data stays complete.
+            ckpt_conn
+                .checkpoint(CheckpointMode::Truncate {
+                    upper_bound_inclusive: None,
+                })
+                .unwrap_or_else(|e| panic!("[{ctx}] clean checkpoint after fault failed: {e:?}"));
+            exhaustive_assert_complete(&ckpt_conn, &format!("{ctx} post-clean-checkpoint"));
+
+            ckpt_conn.close().unwrap();
+        }
+
+        // Restart and assert recovery is correct + complete.
+        db.restart();
+        let after_restart = db.connect();
+        exhaustive_assert_complete(&after_restart, &format!("{ctx} post-restart"));
+        after_restart.close().unwrap();
+    }
+}
+
 /// What this test checks: if one checkpoint makes a unique-index delete durable in the B-tree
 /// but fails before MVCC cleanup finishes, a later checkpoint retry must not try to delete that
 /// same unique key again.
