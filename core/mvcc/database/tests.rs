@@ -3479,6 +3479,15 @@ fn test_passive_checkpoint_interrupted_at_every_yield_point_recovers() {
     }
 }
 
+/// Number of distinct crash-coin seeds the crash fuzzers run per case at the
+/// probabilistic durability setting (`loss_p < 1.0`). Each seed picks a
+/// different surviving-page subset of the un-fsynced set, so more seeds explore
+/// more crash images — which is where a latent duplication / torn-state bug
+/// would most plausibly hide. The strict setting (`loss_p = 1.0`) is
+/// deterministic (all un-fsynced data lost), so it runs once regardless.
+/// Tunable in one place if these fuzzers ever dominate test time.
+const CRASH_FUZZ_PROB_SEEDS: usize = 8;
+
 /// One case of the crash fuzzer: build a fresh CrashIO-backed MVCC database,
 /// commit `n` rows, drive a Passive checkpoint until it freezes at `point`,
 /// then simulate a power-loss crash (each un-fsynced page lost with probability
@@ -3615,7 +3624,7 @@ fn test_checkpoint_crash_fuzz_recovers_exact_set() {
     let mut prob_retained = 0usize;
     for _seed in 0..3u64 {
         for point in CheckpointYieldPoint::iter() {
-            for &loss_p in &[1.0f64, 0.5] {
+            for loss_p in std::iter::once(1.0f64).chain(std::iter::repeat(0.5f64).take(CRASH_FUZZ_PROB_SEEDS)) {
                 let s = crash_fuzz_case(case_idx, point, loss_p, n);
                 total.pages_lost += s.pages_lost;
                 total.pages_retained += s.pages_retained;
@@ -3761,7 +3770,7 @@ fn test_commit_crash_fuzz_atomic_and_recovers() {
     // its IO count no longer fires (safety bound well above a commit's IO count).
     for fault_n in 1..=40i64 {
         let mut faulted_any = false;
-        for &loss_p in &[1.0f64, 0.5] {
+        for loss_p in std::iter::once(1.0f64).chain(std::iter::repeat(0.5f64).take(CRASH_FUZZ_PROB_SEEDS)) {
             let faulted = crash_fuzz_commit_case(case_idx, fault_n, loss_p, base);
             case_idx += 1;
             faulted_any |= faulted;
@@ -3897,7 +3906,7 @@ fn test_checkpoint_io_crash_fuzz_recovers_exact_set() {
     let mut any_faulted = false;
     for fault_n in 1..=200i64 {
         let mut faulted_any = false;
-        for &loss_p in &[1.0f64, 0.5] {
+        for loss_p in std::iter::once(1.0f64).chain(std::iter::repeat(0.5f64).take(CRASH_FUZZ_PROB_SEEDS)) {
             let faulted = crash_fuzz_checkpoint_io_case(case_idx, fault_n, loss_p, n);
             case_idx += 1;
             faulted_any |= faulted;
@@ -4039,7 +4048,7 @@ fn test_recovery_crash_fuzz_converges() {
     let mut any_faulted = false;
     for fault_n in 1..=200i64 {
         let mut faulted_any = false;
-        for &loss_p in &[1.0f64, 0.5] {
+        for loss_p in std::iter::once(1.0f64).chain(std::iter::repeat(0.5f64).take(CRASH_FUZZ_PROB_SEEDS)) {
             let faulted = crash_fuzz_recovery_case(case_idx, fault_n, loss_p, base, extra);
             case_idx += 1;
             faulted_any |= faulted;
