@@ -1203,35 +1203,50 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                 tracing::debug!("Acquiring blocking checkpoint lock");
                 let locked = self.checkpoint_lock.write();
                 if !locked {
-                    // The only possible writer at this point is VACUUM (we hold
-                    // `checkpoint_in_progress`, so no other checkpoint is running).
-                    // Preserve the existing Busy-on-contention semantics: the
-                    // auto-checkpoint caller swallows Busy, the user-facing one
-                    // surfaces it.
+                    // No other checkpoint is running (the in-progress gate
+                    // serialises that). The only other writer that can hold
+                    // a conflicting lock here is VACUUM. Returning Busy
+                    // propagates through `step()` to
+                    // `cleanup_after_external_io_error`, which calls
+                    // `pager.rollback_tx` — that drops the dirty pages,
+                    // rolls the WAL coordination back to its pre-checkpoint
+                    // max_frame (uncommitted frames sit in the WAL file as
+                    // junk until overwritten, invisible to recovery), and
+                    // hands the freelist back to its pre-checkpoint state.
+                    // Auto-checkpoint callers swallow this Busy; user-facing
+                    // callers surface it.
                     return Err(crate::LimboError::Busy);
                 }
                 self.lock_states.blocking_checkpoint_lock_held = true;
 
-                // Publications that affect concurrent-reader visibility — moved
-                // here from the (now unlocked) CommitPagerTxn so that readers
-                // see the pre-checkpoint state until the lock is taken, and
-                // the post-checkpoint state once the lock-held publication
-                // (including GC in Finalize) completes. If we only did the
-                // pager commit and stopped here, retries on later failures
-                // would start from this durable prefix — durable_txid_max is
-                // bumped here so a retried checkpoint sees the right boundary.
+                // We hold the lock — now publish the checkpoint atomically.
+                // The pager tx is still alive: WriteRow's dirty pages, the
+                // staged page-1 header from CommitPagerTxn, and any
+                // freelist mutations from btree_create are all uncommitted.
+                // commit_tx flushes them + writes the WAL commit frame.
+                // The commit frame becoming visible is what makes the
+                // checkpoint's WAL frames part of the durable BTree state.
+                // Pair it with the in-memory marker publication below so
+                // recovery and concurrent readers see all-or-nothing.
                 //
                 // Empty write_set / index_write_set means CommitPagerTxn was
                 // skipped (PrepareCheckpoint transitioned directly to TakeLock),
-                // so there is no staged header to publish.
+                // so there is no pager tx to commit either.
                 if !self.write_set.is_empty() || !self.index_write_set.is_empty() {
+                    let commit_result = self
+                        .pager
+                        .commit_tx(&self.connection, self.update_transaction_state)?;
+                    match commit_result {
+                        IOResult::Done(_) => {}
+                        IOResult::IO(io) => return Ok(TransitionResult::Io(io)),
+                    }
+                    self.lock_states.pager_read_tx = false;
+                    self.lock_states.pager_write_tx = false;
+
                     // Drain the staged root_page allocations into MvStore
                     // BEFORE publish_checkpointed_schema_roots, which reads
                     // `table_id_to_rootpage` to translate still-negative
-                    // schema entries to their real root_page. Done under
-                    // `blocking_checkpoint_lock.write()` so concurrent
-                    // readers see this transition atomically with the
-                    // marker publication.
+                    // schema entries to their real root_page.
                     for (table_id, root_page) in self.pending_root_page_allocations.drain() {
                         self.mvstore
                             .insert_table_id_to_rootpage(table_id, Some(root_page));
@@ -1763,6 +1778,16 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
             }
 
             CheckpointState::CommitPagerTxn => {
+                // Stage the new page-1 header into the pager's dirty cache.
+                // The actual pager `commit_tx` — which writes the WAL commit
+                // frame, ends the write tx, and makes everything visible
+                // through find_frame — is deferred to TakeLock so it lands
+                // atomically with the in-memory marker publication. If
+                // TakeLock can't acquire the lock, `pager.rollback_tx` in
+                // `cleanup_after_external_io_error` discards the dirty pages,
+                // uncommitted WAL frames, and freelist mutations together —
+                // there is no half-committed checkpoint state for recovery
+                // to choke on.
                 if !self.header_staged_for_commit {
                     let mut checkpoint_header =
                         *self.mvstore.global_header.read().as_ref().ok_or_else(|| {
@@ -1790,31 +1815,13 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                     self.staged_checkpoint_header = Some(staged_header);
                     self.header_staged_for_commit = true;
                 }
-                // If commit_tx fails, the `?` propagates to step() which rolls back
-                // the pager transaction. durable_txid_max is NOT advanced (only happens
-                // on success below), so a retry will re-stage from the previous boundary.
-                // The logical log is also unaffected — its offset is not advanced here.
-                tracing::debug!("Committing pager transaction");
-                let result = self
-                    .pager
-                    .commit_tx(&self.connection, self.update_transaction_state)?;
-                match result {
-                    IOResult::Done(_) => {
-                        // Pager commit atomically staged data + metadata into WAL.
-                        // The DATA is durable. But the VISIBLE marker publications
-                        // (durable_txid_max bump, global_header replace,
-                        // publish_checkpointed_schema_roots) are deferred to
-                        // TakeLock so concurrent readers don't observe an
-                        // in-between state where pager has new rows but the
-                        // version-chain GC hasn't yet run. CommitPagerTxn is
-                        // unlocked; publication is under blocking_checkpoint_lock.
-                        self.state = CheckpointState::TakeLock;
-                        self.lock_states.pager_read_tx = false;
-                        self.lock_states.pager_write_tx = false;
-                        Ok(TransitionResult::Continue)
-                    }
-                    IOResult::IO(io) => Ok(TransitionResult::Io(io)),
-                }
+                // No pager.commit_tx here. Pager tx stays alive through
+                // TakeLock; lock_states.pager_{read,write}_tx remain set so
+                // the rollback path in cleanup_after_external_io_error knows
+                // to roll us back if anything between here and TakeLock's
+                // commit fails.
+                self.state = CheckpointState::TakeLock;
+                Ok(TransitionResult::Continue)
             }
 
             CheckpointState::TruncateLogicalLog => {
