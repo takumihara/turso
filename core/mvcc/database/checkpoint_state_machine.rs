@@ -1360,9 +1360,17 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                         .durable_txid_max
                         .store(self.durable_txid_max_new, Ordering::SeqCst);
                     self.gc_checkpointed_versions();
-                    self.mvstore.drop_unused_row_versions();
                     self.checkpoint_lock.unlock();
                     self.lock_states.blocking_checkpoint_lock_held = false;
+                    // Full-store reclamation runs WITHOUT the reader-blocking
+                    // lock: drop_unused_row_versions is lwm-driven and uses
+                    // per-chain locking + lazy SkipMap removal (it never does
+                    // the TOCTOU-prone SkipMap remove that
+                    // gc_checkpointed_versions does), so it is safe to run
+                    // concurrently with readers and writers. Keeping it off
+                    // the lock avoids holding the lock across an O(total_rows)
+                    // scan.
+                    self.mvstore.drop_unused_row_versions();
                     self.checkpoint_result = Some(CheckpointResult::default());
                     self.flush_completed = true;
                     self.state = CheckpointState::Finalize;
@@ -2048,9 +2056,13 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                         .durable_txid_max
                         .store(self.durable_txid_max_new, Ordering::SeqCst);
                     self.gc_checkpointed_versions();
-                    self.mvstore.drop_unused_row_versions();
                     self.checkpoint_lock.unlock();
                     self.lock_states.blocking_checkpoint_lock_held = false;
+                    // Full-store reclamation runs WITHOUT the reader-blocking
+                    // lock — see the note in the stop_after_flush path. Safe
+                    // to run concurrently; keeps the O(total_rows) scan off
+                    // the lock.
+                    self.mvstore.drop_unused_row_versions();
                 }
                 // Release the single-orchestrator gate AFTER unlocking
                 // blocking_checkpoint_lock so the next checkpoint can take the
