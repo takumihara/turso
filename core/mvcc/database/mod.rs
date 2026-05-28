@@ -2924,14 +2924,26 @@ pub struct MvStore<Clock: LogicalClock> {
     exclusive_tx: AtomicU64,
     commit_coordinator: Arc<CommitCoordinator>,
     global_header: Arc<RwLock<Option<DatabaseHeader>>>,
-    /// MVCC checkpoints are always TRUNCATE, plus they block all other transactions.
-    /// This guarantees that never need to let transactions read from the SQLite WAL.
-    /// In MVCC, the checkpoint procedure is roughly as follows:
-    /// - Take the blocking_checkpoint_lock
-    /// - Write everything in the logical log to the pager, and from there commit to the SQLite WAL.
-    /// - Immediately TRUNCATE checkpoint the WAL into the database file.
-    /// - Release the blocking_checkpoint_lock.
+    /// MVCC checkpoints lock readers and writers out of the engine only during the
+    /// in-memory marker-publication and metadata-mutation phase. The MvStore → WAL
+    /// write-out (BeginPagerTxn → WriteRow → WriteIndexRow → CommitPagerTxn) runs
+    /// WITHOUT this lock, so concurrent `BEGIN CONCURRENT`s don't observe the writer
+    /// flag and don't return Busy during the I/O-heavy portion of the checkpoint.
+    /// The procedure is:
+    /// - (unlocked) Snapshot MvStore via snapshot_ts; collect committed versions;
+    ///   begin pager txn; write rows; commit pager txn (WAL has the data, fsynced).
+    /// - (locked) Take the blocking_checkpoint_lock; truncate logical log; fsync;
+    ///   CheckpointWal → SyncDbFile → TruncateWal; GC; publish durable_txid_max;
+    ///   release the lock.
     blocking_checkpoint_lock: Arc<TursoRwLock>,
+    /// Single-orchestrator gate for MVCC checkpoints. Set when a CheckpointStateMachine
+    /// is actively running its unlocked write-out phase; cleared on completion or
+    /// error. Multiple commits triggering `should_checkpoint()` race to set this;
+    /// only one wins and runs the checkpoint, the others skip it. Necessary because
+    /// the previously-implicit single-orchestrator invariant (provided by
+    /// `blocking_checkpoint_lock` being acquired in AcquireLock as the *first* state)
+    /// no longer holds once the lock is moved past the pager-write phase.
+    checkpoint_in_progress: AtomicBool,
     /// The highest transaction ID that has been made durable in the WAL.
     /// Used to skip checkpointing transactions from mv store to WAL that have already been processed.
     durable_txid_max: AtomicU64,
@@ -3013,6 +3025,7 @@ impl<Clock: LogicalClock> MvStore<Clock> {
             commit_coordinator: Arc::new(CommitCoordinator::new()),
             global_header: Arc::new(RwLock::new(None)),
             blocking_checkpoint_lock: Arc::new(TursoRwLock::new()),
+            checkpoint_in_progress: AtomicBool::new(false),
             durable_txid_max: AtomicU64::new(0),
             last_committed_schema_change_ts: AtomicU64::new(0),
             last_committed_tx_ts: AtomicU64::new(0),

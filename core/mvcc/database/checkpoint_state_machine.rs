@@ -29,7 +29,12 @@ use strum::EnumCount;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckpointState {
-    AcquireLock,
+    /// Unlocked prelude: try to claim `MvStore::checkpoint_in_progress` (the
+    /// single-orchestrator gate that used to be implicit in `blocking_checkpoint_lock`
+    /// being acquired first), capture a `snapshot_ts` upper bound, run the
+    /// version-collection and metadata-staging work that used to live in the
+    /// old AcquireLock state body. No `blocking_checkpoint_lock` is held.
+    PrepareCheckpoint,
     BeginPagerTxn,
     WriteRow {
         write_set_index: usize,
@@ -52,6 +57,11 @@ pub enum CheckpointState {
         index_write_set_index: usize,
     },
     CommitPagerTxn,
+    /// Take `blocking_checkpoint_lock.write()` after the unlocked pager work has
+    /// committed (WAL frames are durable). Held for the remainder of the state
+    /// machine — through CheckpointWal / SyncDbFile / TruncateLog / Truncate WAL /
+    /// GC / marker publication / Finalize.
+    TakeLock,
     CheckpointWal,
     /// Fsync the database file after checkpoint, before truncating WAL.
     /// This ensures durability: if we crash after WAL truncation but before DB fsync,
@@ -164,6 +174,32 @@ pub struct CheckpointStateMachine<Clock: LogicalClock> {
     staged_checkpoint_header: Option<DatabaseHeader>,
     /// Guard to avoid restaging page 1 across CommitPagerTxn async retries.
     header_staged_for_commit: bool,
+    /// Snapshot of `MvStore::last_committed_tx_ts` captured at the start of the
+    /// unlocked PrepareCheckpoint state. Used as the upper-bound filter in
+    /// `maybe_get_checkpointable_versions` so concurrent commits with a higher
+    /// `begin_ts` arriving during the unlocked collection/write phase aren't
+    /// partially picked up — they get picked up by the next checkpoint pass.
+    /// Also drives `durable_txid_max_new`, so the marker can never claim a
+    /// version durable that we did not actually flush.
+    snapshot_ts: u64,
+    /// `true` iff this state machine successfully claimed
+    /// `MvStore::checkpoint_in_progress`. Required so that the matching
+    /// `store(false)` happens exactly when this state machine releases the
+    /// gate — in Finalize on success, in cleanup_after_external_io_error on
+    /// error, and in Drop as a safety net.
+    owns_checkpoint_in_progress: bool,
+    /// `true` for the "flush half" of a split checkpoint. When set, after
+    /// TakeLock publishes the durable markers + GCs MvStore, the state machine
+    /// releases the lock and jumps straight to Finalize without running the
+    /// WAL → DB → log-truncate → WAL-truncate sequence. The next regular
+    /// checkpoint() (which finds an empty write_set) does the backfill half.
+    /// Production paths leave this `false`; the test path uses `flush_to_wal`
+    /// to exercise the in-between state where WAL has frames, DB doesn't, and
+    /// MvStore has GC'd — so reads MUST come through the pager/WAL path.
+    stop_after_flush: bool,
+    /// Set in TakeLock when `stop_after_flush` ran the gc + unlock prelude, so
+    /// Finalize knows to skip the redundant work and just clean up the gate.
+    flush_completed: bool,
 }
 
 #[cfg(any(test, injected_yields))]
@@ -330,7 +366,7 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
         #[cfg(any(test, injected_yields))]
         let yield_instance_id = connection.next_yield_instance_id();
         Self {
-            state: CheckpointState::AcquireLock,
+            state: CheckpointState::PrepareCheckpoint,
             lock_states: LockStates {
                 blocking_checkpoint_lock_held: false,
                 pager_read_tx: false,
@@ -360,7 +396,29 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
             durable_mvcc_metadata,
             staged_checkpoint_header: None,
             header_staged_for_commit: false,
+            snapshot_ts: 0,
+            owns_checkpoint_in_progress: false,
+            stop_after_flush: false,
+            flush_completed: false,
         }
+    }
+
+    /// Construct a state machine that performs only the "flush half" of a
+    /// checkpoint: PrepareCheckpoint → BeginPagerTxn → ... → CommitPagerTxn →
+    /// TakeLock (publish markers + GC) → release lock → Finalize.
+    /// The WAL → DB backfill and log/WAL truncation are NOT performed; the
+    /// next regular checkpoint covers them naturally because it sees an
+    /// empty write_set and falls straight through TakeLock → CheckpointWal.
+    pub fn new_flush_only(
+        pager: Arc<Pager>,
+        mvstore: Arc<MvStore<Clock>>,
+        connection: Arc<Connection>,
+        update_transaction_state: bool,
+        sync_mode: SyncMode,
+    ) -> Self {
+        let mut sm = Self::new(pager, mvstore, connection, update_transaction_state, sync_mode);
+        sm.stop_after_flush = true;
+        sm
     }
 
     #[cfg(test)]
@@ -407,9 +465,27 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
             self.checkpoint_lock.unlock();
             self.lock_states.blocking_checkpoint_lock_held = false;
         }
+
+        // Release the single-orchestrator gate. The error path can be hit at
+        // any state past PrepareCheckpoint, including during the unlocked pager
+        // write phase where `blocking_checkpoint_lock` was never taken — so
+        // this is tied to `owns_checkpoint_in_progress`, not the lock state.
+        if self.owns_checkpoint_in_progress {
+            self.mvstore
+                .checkpoint_in_progress
+                .store(false, Ordering::Release);
+            self.owns_checkpoint_in_progress = false;
+        }
     }
 
-    /// Returns all checkpointable [RowVersion]s for that `table_id`
+    /// Returns all checkpointable [RowVersion]s for that `table_id`.
+    ///
+    /// Filters by `self.snapshot_ts`: any version with `begin_ts > snapshot_ts`
+    /// (or `end_ts > snapshot_ts`) is considered "arrived after we started this
+    /// checkpoint" and is excluded from this pass. The next pass picks it up.
+    /// This is the upper-bound counterpart to the existing `durable_txid_max_old`
+    /// lower-bound check, and it's what makes the unlocked collection safe under
+    /// concurrent commits.
     fn maybe_get_checkpointable_versions(
         &self,
         versions: &[RowVersion],
@@ -434,6 +510,19 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
             if begin_ts.is_none() && end_ts.is_none() {
                 // Rolled-back garbage and active TxID-only placeholders are not part of
                 // the durable row history, so they must not influence DB-file existence.
+                continue;
+            }
+            // Upper-bound filter: skip versions that arrived after this checkpoint
+            // pass started. They'll be picked up by the next pass. Note that
+            // `exists_in_db_file` is determined by older versions in the same
+            // chain; if a newer version is skipped, the older state still
+            // correctly reflects what's in the DB file.
+            if begin_ts.is_some_and(|b| b > self.snapshot_ts) {
+                continue;
+            }
+            if end_ts.is_some_and(|e| e > self.snapshot_ts) {
+                // Tombstone arrived after our snapshot; treat the row as still
+                // present from this pass's perspective.
                 continue;
             }
             // Rows marked btree_resident existed in the DB file before MVCC tracked them.
@@ -1005,19 +1094,42 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
 
     fn step_inner(&mut self, _context: &()) -> Result<TransitionResult<CheckpointResult>> {
         match &self.state {
-            CheckpointState::AcquireLock => {
-                inject_transition_yield!(self, CheckpointYieldPoint::BeforeAcquireLock);
-
-                tracing::debug!("Acquiring blocking checkpoint lock");
-                let locked = self.checkpoint_lock.write();
-                if !locked {
-                    return Err(crate::LimboError::Busy);
+            CheckpointState::PrepareCheckpoint => {
+                // Single-orchestrator gate. Multiple commits may have triggered
+                // `should_checkpoint()` concurrently; only one runs the checkpoint,
+                // the rest skip and let the in-flight one cover their work. This
+                // was previously implicit in `blocking_checkpoint_lock` being the
+                // first thing taken; now that the lock is moved past the pager
+                // write phase, we need an explicit flag.
+                if self
+                    .mvstore
+                    .checkpoint_in_progress
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    // Another checkpoint is already running. Return a no-op result;
+                    // the auto-checkpoint caller swallows this and the user-facing
+                    // checkpoint caller will see "nothing was backfilled."
+                    // Transition to Finalize so the StateMachine wrapper's
+                    // is_finalized() assertion is satisfied. We did no work
+                    // and own no resources, so the Finalize body's cleanup
+                    // is skipped for the skip path.
+                    self.state = CheckpointState::Finalize;
+                    return Ok(TransitionResult::Done(CheckpointResult::default()));
                 }
-                self.lock_states.blocking_checkpoint_lock_held = true;
+                self.owns_checkpoint_in_progress = true;
+
+                // Capture an upper bound for what we'll consider "committed enough
+                // to flush this pass." Concurrent commits arriving with a higher
+                // begin_ts during the unlocked write phase get picked up by the
+                // next checkpoint. `durable_txid_max_new` is derived from
+                // snapshot_ts, so the marker never claims a version durable that
+                // we did not actually flush.
+                self.snapshot_ts = self.mvstore.last_committed_tx_ts.load(Ordering::Acquire);
 
                 // Checkpoint state machines can be created before they are run.
-                // Resample after serializing with other checkpoints so already-durable
-                // index deletes are not replayed.
+                // Resample after serializing (via `checkpoint_in_progress`) so
+                // already-durable index deletes are not replayed.
                 self.refresh_checkpoint_bounds();
 
                 self.collect_committed_table_row_versions();
@@ -1025,21 +1137,21 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
 
                 self.collect_committed_index_row_versions();
                 tracing::debug!("Collected {} index row changes", self.index_write_set.len());
-                // Checkpoint boundary is derived from a stable snapshot under the blocking lock:
-                // old durable boundary plus the latest committed tx watermark. This covers both
-                // row/index commits and header-only commits.
+                // Checkpoint boundary uses the snapshot_ts captured above. This
+                // is the SAME atomic source as the old `committed_max` read, but
+                // captured BEFORE collection so versions ≤ snapshot_ts in the
+                // write_set are bounded by the same watermark we'll publish.
                 let durable_old = self.durable_txid_max_old.map(u64::from).unwrap_or_default();
-                let committed_max = self.mvstore.last_committed_tx_ts.load(Ordering::Acquire);
                 #[cfg(any(test, debug_assertions))]
                 {
                     let collected_max = self.max_collected_version_timestamp();
                     turso_assert!(
-                        committed_max >= collected_max,
-                        "MVCC checkpoint collected version timestamp above committed watermark",
-                        { "collected_max": collected_max, "committed_max": committed_max }
+                        self.snapshot_ts >= collected_max,
+                        "MVCC checkpoint collected version timestamp above snapshot_ts",
+                        { "collected_max": collected_max, "snapshot_ts": self.snapshot_ts }
                     );
                 }
-                self.durable_txid_max_new = durable_old.max(committed_max);
+                self.durable_txid_max_new = durable_old.max(self.snapshot_ts);
                 self.maybe_stage_mvcc_metadata_write()?;
 
                 self.mvstore
@@ -1047,11 +1159,82 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                     .on_checkpoint_start(self.durable_txid_max_new)?;
 
                 if self.write_set.is_empty() && self.index_write_set.is_empty() {
-                    // Nothing to checkpoint, skip pager txn and go straight to WAL checkpoint.
-                    self.state = CheckpointState::CheckpointWal;
+                    // Nothing to checkpoint at the pager layer. Skip the pager
+                    // write phase and go directly to taking the lock for the
+                    // backfill + marker publication.
+                    self.state = CheckpointState::TakeLock;
                 } else {
                     self.state = CheckpointState::BeginPagerTxn;
                 }
+                Ok(TransitionResult::Continue)
+            }
+            CheckpointState::TakeLock => {
+                inject_transition_yield!(self, CheckpointYieldPoint::BeforeAcquireLock);
+                tracing::debug!("Acquiring blocking checkpoint lock");
+                let locked = self.checkpoint_lock.write();
+                if !locked {
+                    // The only possible writer at this point is VACUUM (we hold
+                    // `checkpoint_in_progress`, so no other checkpoint is running).
+                    // Preserve the existing Busy-on-contention semantics: the
+                    // auto-checkpoint caller swallows Busy, the user-facing one
+                    // surfaces it.
+                    return Err(crate::LimboError::Busy);
+                }
+                self.lock_states.blocking_checkpoint_lock_held = true;
+
+                // Publications that affect concurrent-reader visibility — moved
+                // here from the (now unlocked) CommitPagerTxn so that readers
+                // see the pre-checkpoint state until the lock is taken, and
+                // the post-checkpoint state once the lock-held publication
+                // (including GC in Finalize) completes. If we only did the
+                // pager commit and stopped here, retries on later failures
+                // would start from this durable prefix — durable_txid_max is
+                // bumped here so a retried checkpoint sees the right boundary.
+                //
+                // Empty write_set / index_write_set means CommitPagerTxn was
+                // skipped (PrepareCheckpoint transitioned directly to TakeLock),
+                // so there is no staged header to publish.
+                if !self.write_set.is_empty() || !self.index_write_set.is_empty() {
+                    self.mvstore
+                        .durable_txid_max
+                        .store(self.durable_txid_max_new, Ordering::SeqCst);
+                    let header = self.staged_checkpoint_header.take().ok_or_else(|| {
+                        LimboError::InternalError(
+                            "checkpoint header was not staged before pager commit".to_string(),
+                        )
+                    })?;
+                    self.mvstore.global_header.write().replace(header);
+                    self.publish_checkpointed_schema_roots();
+                }
+                inject_transition_failure!(
+                    self,
+                    CheckpointYieldPoint::AfterDurableBoundaryAdvanced
+                );
+                inject_transition_yield!(
+                    self,
+                    CheckpointYieldPoint::AfterDurableBoundaryAdvanced
+                );
+
+                if self.stop_after_flush {
+                    // Flush-only path: GC MvStore versions whose durable copy
+                    // is now in WAL frames, release the blocking lock, and
+                    // jump to Finalize. The WAL is intentionally left
+                    // non-empty so a subsequent reader exercising the
+                    // MvccLazyCursor must consult pager.read_page → WAL.
+                    self.mvstore
+                        .durable_txid_max
+                        .store(self.durable_txid_max_new, Ordering::SeqCst);
+                    self.gc_checkpointed_versions();
+                    self.mvstore.drop_unused_row_versions();
+                    self.checkpoint_lock.unlock();
+                    self.lock_states.blocking_checkpoint_lock_held = false;
+                    self.checkpoint_result = Some(CheckpointResult::default());
+                    self.flush_completed = true;
+                    self.state = CheckpointState::Finalize;
+                    return Ok(TransitionResult::Continue);
+                }
+
+                self.state = CheckpointState::CheckpointWal;
                 Ok(TransitionResult::Continue)
             }
             CheckpointState::BeginPagerTxn => {
@@ -1606,31 +1789,16 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                 match result {
                     IOResult::Done(_) => {
                         // Pager commit atomically staged data + metadata into WAL.
-                        // Advance the in-memory durable boundary immediately so that if
-                        // later checkpoint phases fail, a same-process retry starts from
-                        // this durable prefix instead of re-staging older versions.
-                        self.mvstore
-                            .durable_txid_max
-                            .store(self.durable_txid_max_new, Ordering::SeqCst);
-                        self.state = CheckpointState::CheckpointWal;
+                        // The DATA is durable. But the VISIBLE marker publications
+                        // (durable_txid_max bump, global_header replace,
+                        // publish_checkpointed_schema_roots) are deferred to
+                        // TakeLock so concurrent readers don't observe an
+                        // in-between state where pager has new rows but the
+                        // version-chain GC hasn't yet run. CommitPagerTxn is
+                        // unlocked; publication is under blocking_checkpoint_lock.
+                        self.state = CheckpointState::TakeLock;
                         self.lock_states.pager_read_tx = false;
                         self.lock_states.pager_write_tx = false;
-                        // Publish the exact page-1 snapshot that was staged into the pager txn.
-                        let header = self.staged_checkpoint_header.take().ok_or_else(|| {
-                            LimboError::InternalError(
-                                "checkpoint header was not staged before pager commit".to_string(),
-                            )
-                        })?;
-                        self.mvstore.global_header.write().replace(header);
-                        self.publish_checkpointed_schema_roots();
-                        inject_transition_failure!(
-                            self,
-                            CheckpointYieldPoint::AfterDurableBoundaryAdvanced
-                        );
-                        inject_transition_yield!(
-                            self,
-                            CheckpointYieldPoint::AfterDurableBoundaryAdvanced
-                        );
                         Ok(TransitionResult::Continue)
                     }
                     IOResult::IO(io) => Ok(TransitionResult::Io(io)),
@@ -1742,12 +1910,24 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                     "checkpoint finalized after pager writes without publishing schema changes"
                 );
 
-                self.mvstore
-                    .durable_txid_max
-                    .store(self.durable_txid_max_new, Ordering::SeqCst);
-                self.gc_checkpointed_versions();
-                self.mvstore.drop_unused_row_versions();
-                self.checkpoint_lock.unlock();
+                if !self.flush_completed {
+                    self.mvstore
+                        .durable_txid_max
+                        .store(self.durable_txid_max_new, Ordering::SeqCst);
+                    self.gc_checkpointed_versions();
+                    self.mvstore.drop_unused_row_versions();
+                    self.checkpoint_lock.unlock();
+                    self.lock_states.blocking_checkpoint_lock_held = false;
+                }
+                // Release the single-orchestrator gate AFTER unlocking
+                // blocking_checkpoint_lock so the next checkpoint can take the
+                // lock cleanly. Drop is the safety net for error paths.
+                if self.owns_checkpoint_in_progress {
+                    self.mvstore
+                        .checkpoint_in_progress
+                        .store(false, Ordering::Release);
+                    self.owns_checkpoint_in_progress = false;
+                }
                 self.finalize(&())?;
                 Ok(TransitionResult::Done(
                     self.checkpoint_result.take().ok_or_else(|| {
@@ -1790,6 +1970,20 @@ impl<Clock: LogicalClock> StateTransition for CheckpointStateMachine<Clock> {
 
     fn is_finalized(&self) -> bool {
         matches!(self.state, CheckpointState::Finalize)
+    }
+}
+
+impl<Clock: LogicalClock> Drop for CheckpointStateMachine<Clock> {
+    /// Safety net for `checkpoint_in_progress`. The flag is normally cleared
+    /// by `Finalize` on success or by `cleanup_after_external_io_error` on
+    /// error; this guard covers paths where the state machine is dropped
+    /// without going through either (e.g. a panic during step).
+    fn drop(&mut self) {
+        if self.owns_checkpoint_in_progress {
+            self.mvstore
+                .checkpoint_in_progress
+                .store(false, Ordering::Release);
+        }
     }
 }
 

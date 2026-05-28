@@ -1554,6 +1554,128 @@ fn test_checkpoint_truncates_wal_last() {
     );
 }
 
+/// Proves that MVCC reads work when the data lives only in WAL frames, i.e.
+/// MvStore has been GC'd for those rows AND the DB file has not been
+/// backfilled yet. This is the in-between state the unlocked checkpoint
+/// reorder relies on: if reads here returned wrong/missing data, the
+/// reorder would be unsound.
+///
+/// The split is exposed via `Connection::mvcc_flush_to_wal()` (PrepareCheckpoint
+/// → CommitPagerTxn → publish markers → GC → release lock) followed by a
+/// regular `Connection::checkpoint(...)` (which sees an empty write_set and
+/// runs the backfill half).
+#[test]
+fn test_mvcc_flush_to_wal_then_read_must_consult_wal() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let db_path = db.path.as_ref().unwrap().clone();
+    let wal_path = wal_path_for_db(&db_path);
+    let db_file_path = std::path::PathBuf::from(&db_path);
+
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+
+    const N: i64 = 50;
+    for i in 1..=N {
+        conn.execute(&format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+            .unwrap();
+    }
+
+    let mvcc_store = db.get_mvcc_store();
+
+    let root_page = get_rows(
+        &conn,
+        "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = 't'",
+    )[0][0]
+        .as_int()
+        .unwrap();
+    let table_id = mvcc_store.get_table_id_from_root_page(root_page);
+
+    let mv_rows_before = mvcc_store
+        .rows
+        .iter()
+        .filter(|e| e.key().table_id == table_id)
+        .count();
+    assert_eq!(
+        mv_rows_before, N as usize,
+        "all rows must be in MvStore before flush"
+    );
+
+    let db_size_before = std::fs::metadata(&db_file_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    // --- Flush half: WAL gets frames, MvStore gets GC'd, DB file untouched. ---
+    conn.mvcc_flush_to_wal()
+        .expect("flush_to_wal must not error")
+        .expect("flush_to_wal must return a result when MVCC is enabled");
+
+    let wal_size_after_flush = wal_path.metadata().map(|m| m.len()).unwrap_or(0);
+    assert!(
+        wal_size_after_flush > 0,
+        "WAL must have frames after flush_to_wal"
+    );
+
+    let db_size_after_flush = std::fs::metadata(&db_file_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    assert_eq!(
+        db_size_before, db_size_after_flush,
+        "DB file must be unchanged after flush_to_wal (no backfill yet)"
+    );
+
+    let mv_rows_after_flush = mvcc_store
+        .rows
+        .iter()
+        .filter(|e| e.key().table_id == table_id)
+        .count();
+    assert_eq!(
+        mv_rows_after_flush, 0,
+        "MvStore must be drained for table rows after flush — they only live in WAL now, so any subsequent read must consult WAL frames"
+    );
+
+    // --- The proof: SELECT must return all rows correctly via pager → WAL. ---
+    let rows = get_rows(&conn, "SELECT id, v FROM t ORDER BY id");
+    assert_eq!(
+        rows.len(),
+        N as usize,
+        "must read all {N} rows from WAL via pager.read_page"
+    );
+    for (i, row) in rows.iter().enumerate() {
+        let id = row[0].as_int().unwrap();
+        let v_text = match &row[1] {
+            Value::Text(t) => t.as_str().to_string(),
+            other => panic!("expected text in column v, got {other:?}"),
+        };
+        assert_eq!(id, (i + 1) as i64);
+        assert_eq!(v_text, format!("v{}", i + 1));
+    }
+
+    // --- Backfill half: empty write_set → CheckpointWal → ... → TruncateWal. ---
+    conn.checkpoint(CheckpointMode::Truncate {
+        upper_bound_inclusive: None,
+    })
+    .unwrap();
+    let wal_size_after_full = wal_path.metadata().map(|m| m.len()).unwrap_or(0);
+    assert_eq!(
+        wal_size_after_full, 0,
+        "WAL must be truncated after the backfill half"
+    );
+
+    // --- Same read, now via DB file. Must return identical results. ---
+    let rows = get_rows(&conn, "SELECT id, v FROM t ORDER BY id");
+    assert_eq!(rows.len(), N as usize);
+    for (i, row) in rows.iter().enumerate() {
+        let id = row[0].as_int().unwrap();
+        let v_text = match &row[1] {
+            Value::Text(t) => t.as_str().to_string(),
+            other => panic!("expected text in column v, got {other:?}"),
+        };
+        assert_eq!(id, (i + 1) as i64);
+        assert_eq!(v_text, format!("v{}", i + 1));
+    }
+}
+
 /// What this test checks: Checkpoint accepts sqlite_schema index-row updates for already-checkpointed indexes
 /// (e.g. column rename), without requiring create/destroy special writes.
 /// Why this matters: RENAME COLUMN on indexed tables rewrites sqlite_schema index SQL text while preserving rootpage.
@@ -2772,12 +2894,16 @@ fn test_checkpoint_resamples_boundary_before_starting() {
     assert_eq!(&integrity[0][0].to_string(), "ok");
 }
 
-/// What this test checks: a checkpoint state machine created before another checkpoint
-/// advances the durable boundary must resample that boundary after taking the checkpoint lock.
-/// Why this matters: otherwise a delayed checkpoint can replay an already-durable unique-index
-/// delete and fail.
+/// What this test checks: when a checkpoint state machine is paused
+/// mid-flow (between the pager-commit phase and TakeLock), a concurrent
+/// second-checkpoint request must NOT run in parallel and must not corrupt
+/// the durable boundary. With the `checkpoint_in_progress` orchestrator
+/// gate, the second request is a no-op, and the paused one resumes
+/// cleanly. The original variant of this test relied on two state
+/// machines racing past AcquireLock; that race no longer exists by
+/// construction.
 #[test]
-fn test_checkpoint_resamples_boundary_before_starting_with_yield_injection() {
+fn test_concurrent_checkpoint_request_serializes_via_gate() {
     let db = MvccTestDbNoConn::new_with_random_db();
     let conn = db.connect();
     conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
@@ -2833,23 +2959,33 @@ fn test_checkpoint_resamples_boundary_before_starting_with_yield_injection() {
         "first checkpoint should yield before acquiring the checkpoint lock"
     );
 
+    // While the delayed checkpoint is paused holding `checkpoint_in_progress`,
+    // a second checkpoint request must short-circuit at the gate (no-op),
+    // not run a competing pager-commit + marker-publish sequence.
     let interleaving_conn = db.connect();
-    interleaving_conn.set_failure_injector(Some(FixedFailureInjector::new([(
-        CheckpointYieldPoint::AfterDurableBoundaryAdvanced.point(),
-        LimboError::TxError("synthetic checkpoint failure after pager commit".to_string()),
-    )])));
     interleaving_conn
         .execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        .expect_err("interleaving checkpoint should fail after advancing durable boundary");
-    interleaving_conn.set_failure_injector(None);
+        .expect("interleaving checkpoint short-circuits at the gate, no error");
+
+    // The boundary is bumped in TakeLock (after the yield), so at this
+    // point — while delayed is still paused at BeforeAcquireLock — it must
+    // still be at the previous value. The interleaving call short-circuited
+    // at the gate, so it can't have advanced it either.
     assert_eq!(
         mvcc_store.durable_txid_max.load(Ordering::SeqCst),
-        update_ts
+        first_boundary,
+        "neither paused-delayed nor short-circuited-interleaving should have moved the boundary yet"
     );
 
     let journal_mode_rows = delayed_checkpoint.run_collect_rows().unwrap();
     assert_eq!(journal_mode_rows.len(), 1);
     assert_eq!(&journal_mode_rows[0][0].to_string(), "wal");
+
+    // After delayed resumes, TakeLock runs and the boundary advances.
+    assert!(
+        mvcc_store.durable_txid_max.load(Ordering::SeqCst) >= update_ts,
+        "delayed checkpoint must have advanced the boundary after resuming"
+    );
 
     let rows = get_rows(
         &conn,
@@ -5926,36 +6062,37 @@ fn test_insert_with_checkpoint() {
     }
 }
 
-/// What this test checks: Checkpoint transitions preserve DB/WAL/log ordering and watermark updates for the tested edge case.
-/// Why this matters: Incorrect ordering breaks crash safety, replay boundaries, or durability guarantees.
+/// What this test checks: an auto-checkpoint that hits Busy at the
+/// blocking-lock acquisition does NOT bubble up through the committing
+/// statement — commit succeeds regardless.
+///
+/// Regression context: before, an auto-checkpoint returning Busy used to
+/// abort/rollback the committed statement after its tx was already removed
+/// from the MVCC store. With the unlocked-prelude checkpoint reorder, the
+/// Busy now happens at TakeLock (after the unlocked pager write phase) when
+/// another tx is holding `blocking_checkpoint_lock.read()`. The commit must
+/// still swallow it the same way.
 #[test]
 fn test_auto_checkpoint_busy_is_ignored() {
-    let db = MvccTestDb::new();
-    db.mvcc_store.set_checkpoint_threshold(0);
-
-    // Keep a second transaction open to hold the checkpoint read lock.
-    let tx1 = db
-        .mvcc_store
-        .begin_tx(db.conn.pager.load().clone())
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
         .unwrap();
-    let tx2 = db
-        .mvcc_store
-        .begin_tx(db.conn.pager.load().clone())
-        .unwrap();
+    let mvcc_store = db.get_mvcc_store();
+    mvcc_store.set_checkpoint_threshold(0);
 
-    let row = generate_simple_string_row((-2).into(), 1, "Hello");
-    db.mvcc_store.insert(tx1, row).unwrap();
+    // Keep an unrelated read tx open. Every active MVCC tx holds
+    // `blocking_checkpoint_lock.read()` (via acquire_exclusive_tx), which
+    // means the auto-checkpoint's TakeLock cannot acquire `.write()` and
+    // returns Busy. The committing statement must not surface that Busy.
+    let blocker_tx = mvcc_store.begin_tx(conn.pager.load().clone()).unwrap();
 
-    // Regression: auto-checkpoint returning Busy used to bubble up and cause
-    // statement abort/rollback after the tx was removed.
-    // Commit should succeed even if the auto-checkpoint is busy.
-    commit_tx(db.mvcc_store.clone(), &db.conn, tx1).unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'hello')").unwrap();
 
-    // Cleanup: release the read lock held by tx2.
-    db.mvcc_store.rollback_tx(
-        tx2,
-        db.conn.pager.load().clone(),
-        &db.conn,
+    mvcc_store.rollback_tx(
+        blocker_tx,
+        conn.pager.load().clone(),
+        &conn,
         crate::MAIN_DB_ID,
     );
 }
