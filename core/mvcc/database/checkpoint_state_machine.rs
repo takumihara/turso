@@ -200,6 +200,19 @@ pub struct CheckpointStateMachine<Clock: LogicalClock> {
     /// Set in TakeLock when `stop_after_flush` ran the gc + unlock prelude, so
     /// Finalize knows to skip the redundant work and just clean up the gate.
     flush_completed: bool,
+    /// Root pages allocated during this checkpoint's WriteRow phase (the
+    /// SpecialWrite::BTreeCreate / BTreeCreateIndex branches). These cannot
+    /// be published into `MvStore::table_id_to_rootpage` from the unlocked
+    /// write phase, because `maybe_transform_root_page_to_positive` reads
+    /// that map to translate a connection's still-negative cached root_page
+    /// to its real one — a concurrent INSERT would then open a cursor on
+    /// the new positive root_page and call `pager.read_page` for a frame
+    /// that hasn't yet been published into its own snapshot's max_frame,
+    /// fall back to the DB file (where the page does not exist), and hit
+    /// ShortRead. The map is drained into MvStore under
+    /// `blocking_checkpoint_lock.write()` in TakeLock, alongside the other
+    /// marker publications.
+    pending_root_page_allocations: HashMap<MVTableId, u64>,
 }
 
 #[cfg(any(test, injected_yields))]
@@ -320,6 +333,22 @@ fn is_schema_metadata_only_rewrite(current: &RowVersion, next: Option<&RowVersio
 }
 
 impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
+    /// Resolve a table_id (or index_id) to its root_page, checking the
+    /// state-machine-local pending allocations first and falling back to
+    /// the published `MvStore::table_id_to_rootpage`. Used by WriteRow
+    /// and WriteIndexRow so the unlocked write phase can use the new
+    /// root_page internally without leaking it to concurrent readers
+    /// before TakeLock publishes it.
+    fn resolve_root_page(&self, table_id: MVTableId) -> Option<u64> {
+        if let Some(&rp) = self.pending_root_page_allocations.get(&table_id) {
+            return Some(rp);
+        }
+        self.mvstore
+            .table_id_to_rootpage
+            .get(&table_id)
+            .and_then(|e| *e.value())
+    }
+
     fn refresh_checkpoint_bounds(&mut self) {
         let durable_tx_max = self.mvstore.durable_txid_max.load(Ordering::SeqCst);
         self.durable_txid_max_old = NonZeroU64::new(durable_tx_max);
@@ -400,6 +429,7 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
             owns_checkpoint_in_progress: false,
             stop_after_flush: false,
             flush_completed: false,
+            pending_root_page_allocations: HashMap::default(),
         }
     }
 
@@ -1195,6 +1225,17 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                 // skipped (PrepareCheckpoint transitioned directly to TakeLock),
                 // so there is no staged header to publish.
                 if !self.write_set.is_empty() || !self.index_write_set.is_empty() {
+                    // Drain the staged root_page allocations into MvStore
+                    // BEFORE publish_checkpointed_schema_roots, which reads
+                    // `table_id_to_rootpage` to translate still-negative
+                    // schema entries to their real root_page. Done under
+                    // `blocking_checkpoint_lock.write()` so concurrent
+                    // readers see this transition atomically with the
+                    // marker publication.
+                    for (table_id, root_page) in self.pending_root_page_allocations.drain() {
+                        self.mvstore
+                            .insert_table_id_to_rootpage(table_id, Some(root_page));
+                    }
                     self.mvstore
                         .durable_txid_max
                         .store(self.durable_txid_max_new, Ordering::SeqCst);
@@ -1311,10 +1352,13 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                             let created_root_page: u32 = self.pager.io.block(|| {
                                 self.pager.btree_create(&CreateBTreeFlags::new_table())
                             })?;
-                            self.mvstore.insert_table_id_to_rootpage(
-                                table_id,
-                                Some(created_root_page as u64),
-                            );
+                            // Stage the allocation locally — publishing it
+                            // into `MvStore::table_id_to_rootpage` here would
+                            // be visible to concurrent readers before the
+                            // matching WAL frames are part of their snapshot.
+                            // Drained into MvStore in TakeLock.
+                            self.pending_root_page_allocations
+                                .insert(table_id, created_root_page as u64);
                         }
                         SpecialWrite::BTreeDestroy {
                             table_id,
@@ -1356,10 +1400,10 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                             let created_root_page: u32 = self.pager.io.block(|| {
                                 self.pager.btree_create(&CreateBTreeFlags::new_index())
                             })?;
-                            self.mvstore.insert_table_id_to_rootpage(
-                                index_id,
-                                Some(created_root_page as u64),
-                            );
+                            // See BTreeCreate above — staged locally, drained
+                            // into MvStore under the lock in TakeLock.
+                            self.pending_root_page_allocations
+                                .insert(index_id, created_root_page as u64);
                             // Index struct should already be stored in index_id_to_index from collect_committed_versions
                             turso_assert!(
                                 self.index_id_to_index.contains_key(&index_id),
@@ -1425,26 +1469,13 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                     return Ok(TransitionResult::Continue);
                 }
 
-                let root_page = {
-                    let root_page = self
-                        .mvstore
-                        .table_id_to_rootpage
-                        .get(&table_id)
-                        .unwrap_or_else(|| {
-                            panic!(
-                                "Table ID does not have a root page: {table_id}, row_version: {:?}",
-                                self.get_current_row_version(write_set_index)
-                                    .expect("row version should exist")
-                            )
-                        });
-                    root_page.value().unwrap_or_else(|| {
-                        panic!(
-                            "Table ID does not have a root page: {table_id}, row_version: {:?}",
-                            self.get_current_row_version(write_set_index)
-                                .expect("row version should exist")
-                        )
-                    })
-                };
+                let root_page = self.resolve_root_page(table_id).unwrap_or_else(|| {
+                    panic!(
+                        "Table ID does not have a root page: {table_id}, row_version: {:?}",
+                        self.get_current_row_version(write_set_index)
+                            .expect("row version should exist")
+                    )
+                });
 
                 // If a table was created, it now has a real root page allocated for it, but the 'root_page' field in the sqlite_schema record is still the table id.
                 // So we need to rewrite the row version to use the real root page.
@@ -1453,16 +1484,9 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                     sqlite_schema_rowid,
                 }) = special_write
                 {
-                    let root_page = {
-                        let root_page = self
-                            .mvstore
-                            .table_id_to_rootpage
-                            .get(&table_id)
-                            .expect("Table ID does not have a root page");
-                        root_page
-                            .value()
-                            .expect("Table ID does not have a root page")
-                    };
+                    let root_page = self
+                        .resolve_root_page(table_id)
+                        .expect("Table ID does not have a root page");
                     let row_version = {
                         let (row_version, _) = self
                             .get_current_row_version_mut(write_set_index)
@@ -1487,16 +1511,9 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                 }) = special_write
                 {
                     // Same for index btrees.
-                    let root_page = {
-                        let root_page = self
-                            .mvstore
-                            .table_id_to_rootpage
-                            .get(&index_id)
-                            .expect("Index ID does not have a root page");
-                        root_page
-                            .value()
-                            .expect("Index ID does not have a root page")
-                    };
+                    let root_page = self
+                        .resolve_root_page(index_id)
+                        .expect("Index ID does not have a root page");
                     let row_version = {
                         let (row_version, _) = self
                             .get_current_row_version_mut(write_set_index)
@@ -1643,14 +1660,9 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
                 )
                 });
 
-                // Get root page for this index
+                // Get root page for this index — staged allocations first.
                 let root_page = self
-                    .mvstore
-                    .table_id_to_rootpage
-                    .get(index_id)
-                    .unwrap_or_else(|| panic!("Index ID {index_id} does not have a root page"));
-                let root_page = root_page
-                    .value()
+                    .resolve_root_page(*index_id)
                     .unwrap_or_else(|| panic!("Index ID {index_id} does not have a root page"));
 
                 // Get or create cursor for this index
