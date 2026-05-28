@@ -14065,24 +14065,36 @@ fn mbt_build_prefix(
     db
 }
 
-/// Drive one checkpoint episode against an open database: start the real
-/// `CheckpointStateMachine`, freeze it at `BeforeAcquireLock` (the last unlocked
-/// yield point), issue the `interleaved` commits on a SECOND connection during
-/// that off-lock window (above the checkpoint's snapshot), then resume to
-/// completion. If `fault` is given it is armed on the resume, so the locked phase
-/// (WAL commit -> backfill -> log/WAL truncate) crashes at that IO. Returns
-/// whether the fault fired (so callers can stop enumerating once it is exhausted).
-fn mbt_run_checkpoint_episode(
+/// The unlocked checkpoint yield points, in checkpoint order — the off-lock
+/// prepare-phase boundaries where a concurrent commit can legitimately land
+/// (writers are not yet blocked). Locked points (`AfterAcquireLock`..) would
+/// deadlock an interleaved commit behind the blocking checkpoint lock.
+const MBT_UNLOCKED_POINTS: [CheckpointYieldPoint; 7] = [
+    CheckpointYieldPoint::AfterPrepare,
+    CheckpointYieldPoint::AfterBeginPagerTxn,
+    CheckpointYieldPoint::AfterFirstTableRow,
+    CheckpointYieldPoint::AfterTableRows,
+    CheckpointYieldPoint::AfterIndexRows,
+    CheckpointYieldPoint::AfterStageHeader,
+    CheckpointYieldPoint::BeforeAcquireLock,
+];
+
+/// Drive a real Passive checkpoint while interleaving commits at a SCHEDULE of
+/// unlocked yield points. For each `(point, ids)` in order: freeze the checkpoint
+/// at `point`, commit those ids on a SECOND connection (recording which returned
+/// Ok), then release and continue. After the schedule, if `fault` is set, arm it
+/// and resume so the checkpoint crashes at that IO; otherwise run to completion.
+/// Returns (ids that committed successfully, whether the checkpoint faulted).
+/// `schedule`'s points must be unlocked and listed in checkpoint order.
+fn run_checkpoint_with_interleaving(
     db: &Arc<Database>,
     ckpt_conn: &Arc<crate::Connection>,
-    interleaved: &[i64],
+    schedule: &[(CheckpointYieldPoint, Vec<i64>)],
     fault: Option<(&Arc<super::crash_io::CrashIO>, i64)>,
     ctx: &str,
-) -> bool {
+) -> (Vec<i64>, bool) {
     let mvstore = db.get_mv_store().clone().unwrap();
     let pager = ckpt_conn.pager.load().clone();
-    let injector = FixedYieldInjector::new([CheckpointYieldPoint::BeforeAcquireLock.point()]);
-    ckpt_conn.set_yield_injector(Some(injector.clone()));
     let mut sm = CheckpointStateMachine::new(
         pager.clone(),
         mvstore,
@@ -14094,38 +14106,64 @@ fn mbt_run_checkpoint_episode(
         },
     );
 
-    let mut did_interleave = false;
+    let mut succeeded: Vec<i64> = Vec::new();
     let mut faulted = false;
+
+    // Walk the schedule: freeze at each point, interleave its commits, release.
+    for (point, ids) in schedule {
+        let injector = FixedYieldInjector::new([point.point()]);
+        ckpt_conn.set_yield_injector(Some(injector.clone()));
+        let mut frozen = false;
+        for _ in 0..200_000 {
+            match sm.step(&()) {
+                Ok(TransitionResult::Continue) => {}
+                Ok(TransitionResult::Done(_)) => break,
+                Ok(TransitionResult::Io(io)) => {
+                    if injector.is_empty() {
+                        // Frozen at `point` (off-lock). conn2 has its own (empty)
+                        // injector, so the checkpoint's injector need not be cleared
+                        // to commit; it is cleared after, before arming the next.
+                        let conn2 = db
+                            .connect()
+                            .unwrap_or_else(|e| panic!("[{ctx}] 2nd connect: {e:?}"));
+                        for &id in ids {
+                            if conn2
+                                .execute(&format!("INSERT INTO t VALUES ({id}, 'v{id}')"))
+                                .is_ok()
+                            {
+                                succeeded.push(id);
+                            }
+                        }
+                        // Release the synthetic yield and stop stepping for this point.
+                        let _ = io.wait(pager.io.as_ref());
+                        frozen = true;
+                        break;
+                    } else {
+                        io.wait(pager.io.as_ref()).unwrap_or_else(|e| {
+                            panic!("[{ctx}] pre-freeze io before {point:?}: {e:?}")
+                        });
+                    }
+                }
+                Err(e) => panic!("[{ctx}] checkpoint step before {point:?}: {e:?}"),
+            }
+        }
+        ckpt_conn.set_yield_injector(None);
+        assert!(
+            frozen,
+            "[{ctx}] checkpoint never reached scheduled yield point {point:?}"
+        );
+    }
+
+    // After the schedule: arm the fault (if any) and run to completion / crash.
+    if let Some((cio, n)) = fault {
+        cio.arm_fault_at_io(n);
+    }
     for _ in 0..200_000 {
         match sm.step(&()) {
             Ok(TransitionResult::Continue) => {}
             Ok(TransitionResult::Done(_)) => break,
             Ok(TransitionResult::Io(io)) => {
-                if !did_interleave && injector.is_empty() {
-                    // Frozen at BeforeAcquireLock (off-lock window): interleave the
-                    // commits on a 2nd connection, arm the fault, release the yield.
-                    ckpt_conn.set_yield_injector(None);
-                    {
-                        let conn2 = db
-                            .connect()
-                            .unwrap_or_else(|e| panic!("[{ctx}] 2nd connect: {e:?}"));
-                        for id in interleaved {
-                            conn2
-                                .execute(&format!("INSERT INTO t VALUES ({id}, 'v{id}')"))
-                                .unwrap_or_else(|e| {
-                                    panic!("[{ctx}] interleaved commit {id}: {e:?}")
-                                });
-                        }
-                    }
-                    if let Some((cio, n)) = fault {
-                        cio.arm_fault_at_io(n);
-                    }
-                    did_interleave = true;
-                    if io.wait(pager.io.as_ref()).is_err() {
-                        faulted = true;
-                        break;
-                    }
-                } else if io.wait(pager.io.as_ref()).is_err() {
+                if io.wait(pager.io.as_ref()).is_err() {
                     faulted = true;
                     break;
                 }
@@ -14139,13 +14177,30 @@ fn mbt_run_checkpoint_episode(
     if let Some((cio, _)) = fault {
         cio.disarm_fault();
     }
-    // The injector was already cleared in the freeze branch (it fires exactly
-    // once, before the lock); `did_interleave` proves we reached it. We model a
-    // true crash by dropping the SM without graceful cleanup.
+    // Model a true crash: drop the SM without graceful cleanup.
     drop(sm);
-    assert!(
-        did_interleave,
-        "[{ctx}] checkpoint never froze at BeforeAcquireLock — interleave/coverage missed"
+    (succeeded, faulted)
+}
+
+/// Single-point wrapper used by the trace-replay MBT: freeze at `BeforeAcquireLock`,
+/// interleave `interleaved` (all of which must commit successfully), optionally
+/// crash. Returns whether the checkpoint faulted.
+fn mbt_run_checkpoint_episode(
+    db: &Arc<Database>,
+    ckpt_conn: &Arc<crate::Connection>,
+    interleaved: &[i64],
+    fault: Option<(&Arc<super::crash_io::CrashIO>, i64)>,
+    ctx: &str,
+) -> bool {
+    let schedule = [(
+        CheckpointYieldPoint::BeforeAcquireLock,
+        interleaved.to_vec(),
+    )];
+    let (succeeded, faulted) = run_checkpoint_with_interleaving(db, ckpt_conn, &schedule, fault, ctx);
+    assert_eq!(
+        succeeded.len(),
+        interleaved.len(),
+        "[{ctx}] not every interleaved commit succeeded"
     );
     faulted
 }
@@ -14509,6 +14564,180 @@ fn test_concurrent_commit_during_checkpoint_survives_reopen() {
         ids,
         vec![1, 2, 3, 4, 5, 6, 7, 8],
         "concurrent commit (8) lost by the checkpoint's log truncation"
+    );
+}
+
+/// Open a fresh CrashIO-backed mvcc database with rows `1..=base` committed.
+fn mbt_concurrency_db(
+    path: &str,
+    crash_io: &Arc<super::crash_io::CrashIO>,
+    base: i64,
+) -> Arc<Database> {
+    let db = Database::open_file(crash_io.clone(), path)
+        .unwrap_or_else(|e| panic!("[concurrency setup] open: {e:?}"));
+    {
+        let conn = db.connect().unwrap();
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE INDEX idx_v ON t(v)").unwrap();
+        for i in 1..=base {
+            conn.execute(&format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+                .unwrap();
+        }
+    }
+    db
+}
+
+/// Concurrency fuzzer (granular entry × every crash point): for EACH unlocked
+/// checkpoint yield point, commit a row on a 2nd connection while the checkpoint
+/// is frozen there, then crash the checkpoint at every subsequent mutating IO
+/// (strict + probabilistic durability). The base rows AND the interleaved commit
+/// (which returned success) must ALWAYS recover — a checkpoint crash must never
+/// drop a committed row, no matter where in the off-lock window it landed. Pre-fix
+/// this lost the interleaved commit at every entry point; the fix preserves it.
+#[test]
+fn test_checkpoint_concurrent_commit_fuzz() {
+    use rand::{rngs::StdRng, SeedableRng};
+    let base = 4i64;
+    let interleaved_id = base + 1; // 5
+    let expected: Vec<i64> = (1..=interleaved_id).collect();
+    let mut agg = MbtAgg::default();
+    let mut case = 0u64;
+
+    for point in MBT_UNLOCKED_POINTS {
+        for fault_n in 1..=256i64 {
+            let mut faulted_any = false;
+            for loss_p in mbt_loss_probs(1) {
+                let ci = case;
+                case += 1;
+                let ctx =
+                    format!("concurrent-commit {point:?} fault_n={fault_n} loss_p={loss_p} case={ci}");
+                let path = format!("/cc_fuzz_{ci}.db");
+                let crash_io = Arc::new(super::crash_io::CrashIO::new());
+                let db = mbt_concurrency_db(&path, &crash_io, base);
+                let conn = db.connect().unwrap();
+                let schedule = [(point, vec![interleaved_id])];
+                let (succeeded, faulted) = run_checkpoint_with_interleaving(
+                    &db,
+                    &conn,
+                    &schedule,
+                    Some((&crash_io, fault_n)),
+                    &ctx,
+                );
+                faulted_any |= faulted;
+                assert_eq!(
+                    succeeded,
+                    vec![interleaved_id],
+                    "[{ctx}] interleaved commit did not return success"
+                );
+                let mut rng = StdRng::seed_from_u64(ci);
+                agg.add(loss_p, crash_io.crash(loss_p, &mut rng));
+                drop(conn);
+                drop(db);
+                let db2 = Database::open_file(crash_io.clone(), &path)
+                    .unwrap_or_else(|e| panic!("[{ctx}] reopen: {e:?}"));
+                let conn2 = db2
+                    .connect()
+                    .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect: {e:?}"));
+                let visible = mbt_visible_ids(&conn2);
+                assert_eq!(
+                    visible, expected,
+                    "[{ctx}] a committed row was lost across the checkpoint crash"
+                );
+                mbt_assert_consistent(&conn2, visible.len(), &ctx);
+            }
+            if faulted_any {
+                agg.any_faulted = true;
+            } else {
+                break;
+            }
+        }
+    }
+    assert!(agg.any_faulted, "concurrent-commit fuzzer never injected a fault — vacuous");
+    assert!(
+        agg.strict_lost > 0,
+        "strict crashes never dropped an un-fsynced page — vacuous"
+    );
+    assert!(
+        agg.prob_retained > 0,
+        "probabilistic crashes never retained an un-fsynced page — duplication path untested"
+    );
+}
+
+/// Concurrency fuzzer (more concurrency + interleaving): in a SINGLE checkpoint,
+/// commit a distinct row at EVERY unlocked yield point — seven concurrent commits
+/// distributed across the entire off-lock window — then crash the checkpoint at
+/// every mutating IO AND run it crash-free (`fault_n == 0`). All base rows and all
+/// seven interleaved commits must recover, with no duplication and intact indexes.
+#[test]
+fn test_checkpoint_concurrent_multi_commit_fuzz() {
+    use rand::{rngs::StdRng, SeedableRng};
+    let base = 3i64;
+    let schedule: Vec<(CheckpointYieldPoint, Vec<i64>)> = MBT_UNLOCKED_POINTS
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| (p, vec![base + 1 + i as i64]))
+        .collect();
+    let total = base + MBT_UNLOCKED_POINTS.len() as i64; // 3 + 7 = 10
+    let expected: Vec<i64> = (1..=total).collect();
+    let mut agg = MbtAgg::default();
+    let mut case = 0u64;
+
+    // fault_n == 0: run the checkpoint to completion (no crash). 1..: crash there.
+    for fault_n in 0..=256i64 {
+        let mut faulted_any = false;
+        for loss_p in mbt_loss_probs(1) {
+            let ci = case;
+            case += 1;
+            let ctx = format!("multi-commit fault_n={fault_n} loss_p={loss_p} case={ci}");
+            let path = format!("/cc_multi_{ci}.db");
+            let crash_io = Arc::new(super::crash_io::CrashIO::new());
+            let db = mbt_concurrency_db(&path, &crash_io, base);
+            let conn = db.connect().unwrap();
+            let fault = if fault_n == 0 {
+                None
+            } else {
+                Some((&crash_io, fault_n))
+            };
+            let (succeeded, faulted) =
+                run_checkpoint_with_interleaving(&db, &conn, &schedule, fault, &ctx);
+            faulted_any |= faulted;
+            assert_eq!(
+                succeeded.len(),
+                MBT_UNLOCKED_POINTS.len(),
+                "[{ctx}] not every interleaved commit returned success"
+            );
+            let mut rng = StdRng::seed_from_u64(ci);
+            agg.add(loss_p, crash_io.crash(loss_p, &mut rng));
+            drop(conn);
+            drop(db);
+            let db2 = Database::open_file(crash_io.clone(), &path)
+                .unwrap_or_else(|e| panic!("[{ctx}] reopen: {e:?}"));
+            let conn2 = db2
+                .connect()
+                .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect: {e:?}"));
+            let visible = mbt_visible_ids(&conn2);
+            assert_eq!(
+                visible, expected,
+                "[{ctx}] a committed row was lost (multi-commit + checkpoint crash)"
+            );
+            mbt_assert_consistent(&conn2, visible.len(), &ctx);
+        }
+        // fault_n == 0 is the no-crash baseline; don't treat its lack of fault as
+        // exhaustion. For fault_n >= 1, stop once an IO past the checkpoint's count
+        // no longer faults.
+        if fault_n > 0 && !faulted_any {
+            break;
+        }
+        if faulted_any {
+            agg.any_faulted = true;
+        }
+    }
+    assert!(agg.any_faulted, "multi-commit fuzzer never injected a fault — vacuous");
+    assert!(
+        agg.strict_lost > 0,
+        "strict crashes never dropped an un-fsynced page — vacuous"
     );
 }
 
