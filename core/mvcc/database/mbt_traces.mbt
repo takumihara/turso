@@ -5,111 +5,111 @@ TRACE
 init
 commit 1
 commit 1 2
-checkpointComplete 1 2
 commit 1 2 3
-checkpointComplete 1 2 3
 commit 1 2 3 4
-checkpointComplete 1 2 3 4
 commit 1 2 3 4 5
 commit 1 2 3 4 5 6
 commit 1 2 3 4 5 6 7
-checkpointComplete 1 2 3 4 5 6 7
+checkpointStart 1 2 3 4 5 6 7
 commit 1 2 3 4 5 6 7 8
+checkpointFillWal 1 2 3 4 5 6 7 8
+checkpointBackfillDb 1 2 3 4 5 6 7 8
+checkpointTruncateLog 1 2 3 4 5 6 7 8
+TRACE
+init
+commit 1
+checkpointStart 1
+checkpointFillWal 1
+checkpointBackfillDb 1
+checkpointTruncateLog 1
+commit 1 2
+commit 1 2 3
+checkpointStart 1 2 3
+checkpointFillWal 1 2 3
+checkpointBackfillDb 1 2 3
+checkpointTruncateLog 1 2 3
+commit 1 2 3 4
 TRACE
 init
 commit 1
 commit 1 2
-crashDuringTruncation 1 2
+checkpointStart 1 2
+checkpointFillWal 1 2
+checkpointBackfillDb 1 2
+checkpointTruncateLog 1 2
 commit 1 2 3
+checkpointStart 1 2 3
+checkpointFillWal 1 2 3
+checkpointBackfillDb 1 2 3
+checkpointTruncateLog 1 2 3
 commit 1 2 3 4
-checkpointComplete 1 2 3 4
-commit 1 2 3 4 5
-commit 1 2 3 4 5 6
-crashDuringTruncation 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
-checkpointComplete 1 2 3 4 5 6 7
-commit 1 2 3 4 5 6 7 8
 TRACE
 init
 commit 1
-crashDuringTruncation 1
+checkpointStart 1
+checkpointFillWal 1
+checkpointBackfillDb 1
+checkpointTruncateLog 1
 commit 1 2
-crashDuringTruncation 1 2
+checkpointStart 1 2
 commit 1 2 3
-commit 1 2 3 4
-crashDuringTruncation 1 2 3 4
-commit 1 2 3 4 5
-commit 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
-checkpointComplete 1 2 3 4 5 6 7
-commit 1 2 3 4 5 6 7 8
+checkpointFillWal 1 2 3
+checkpointBackfillDb 1 2 3
+checkpointTruncateLog 1 2 3
+checkpointStart 1 2 3
 TRACE
 init
 commit 1
-checkpointComplete 1
+checkpointStart 1
 commit 1 2
-checkpointComplete 1 2
+checkpointFillWal 1 2
+checkpointBackfillDb 1 2
+checkpointTruncateLog 1 2
 commit 1 2 3
-checkpointComplete 1 2 3
+checkpointStart 1 2 3
+checkpointFillWal 1 2 3
+checkpointBackfillDb 1 2 3
+checkpointTruncateLog 1 2 3
 commit 1 2 3 4
-commit 1 2 3 4 5
-commit 1 2 3 4 5 6
-checkpointComplete 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
-commit 1 2 3 4 5 6 7 8
 TRACE
 init
 commit 1
-crashDuringTruncation 1
 commit 1 2
 commit 1 2 3
-checkpointComplete 1 2 3
 commit 1 2 3 4
 commit 1 2 3 4 5
-crashDuringTruncation 1 2 3 4 5
 commit 1 2 3 4 5 6
-checkpointComplete 1 2 3 4 5 6
+checkpointStart 1 2 3 4 5 6
 commit 1 2 3 4 5 6 7
-checkpointComplete 1 2 3 4 5 6 7
+checkpointFillWal 1 2 3 4 5 6 7
+checkpointBackfillDb 1 2 3 4 5 6 7
+checkpointTruncateLog 1 2 3 4 5 6 7
+checkpointStart 1 2 3 4 5 6 7
 TRACE
 init
 commit 1
-checkpointComplete 1
+checkpointStart 1
 commit 1 2
+checkpointFillWal 1 2
+checkpointBackfillDb 1 2
+checkpointTruncateLog 1 2
+checkpointStart 1 2
+checkpointFillWal 1 2
+checkpointBackfillDb 1 2
+checkpointTruncateLog 1 2
 commit 1 2 3
 commit 1 2 3 4
-crashDuringTruncation 1 2 3 4
-commit 1 2 3 4 5
-commit 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
-checkpointComplete 1 2 3 4 5 6 7
-commit 1 2 3 4 5 6 7 8
-checkpointComplete 1 2 3 4 5 6 7 8
 TRACE
 init
 commit 1
-crashDuringTruncation 1
+checkpointStart 1
+checkpointFillWal 1
+checkpointBackfillDb 1
+checkpointTruncateLog 1
 commit 1 2
-crashDuringTruncation 1 2
+checkpointStart 1 2
+checkpointFillWal 1 2
+checkpointBackfillDb 1 2
+checkpointTruncateLog 1 2
 commit 1 2 3
-checkpointComplete 1 2 3
-commit 1 2 3 4
-commit 1 2 3 4 5
-checkpointComplete 1 2 3 4 5
-commit 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
-crashDuringTruncation 1 2 3 4 5 6 7
-TRACE
-init
-commit 1
-crashDuringTruncation 1
-commit 1 2
-checkpointComplete 1 2
-commit 1 2 3
-commit 1 2 3 4
-crashDuringTruncation 1 2 3 4
-commit 1 2 3 4 5
-checkpointComplete 1 2 3 4 5
-commit 1 2 3 4 5 6
-checkpointComplete 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
+checkpointStart 1 2 3

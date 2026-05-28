@@ -13317,8 +13317,8 @@ fn busy_from_log_tx_strands_pager_commit_lock_then_blocks_subsequent_commit() {
         fn update_header(&self) -> Result<Completion> {
             self.inner.update_header()
         }
-        fn truncate(&self) -> Result<Completion> {
-            self.inner.truncate()
+        fn truncate(&self, checkpointed_through_ts: u64) -> Result<Completion> {
+            self.inner.truncate(checkpointed_through_ts)
         }
         fn get_logical_log_file(&self) -> Arc<dyn File> {
             self.inner.get_logical_log_file()
@@ -13847,26 +13847,33 @@ fn test_global_header_regression_would_lose_committed_user_version() {
 
 // ===========================================================================
 // Model-based crash fuzzing: Quint generates the sequences, the adapter crashes
-// every IO of every step.
+// every IO and interleaves commits into the checkpoint's unlocked phase.
 //
 // `docs/internals/mvcc/checkpoint.qnt` specifies the checkpoint durability
-// contract; `mbt_gen.py` exports diverse event sequences from it into
-// `mbt_traces.mbt` (committed alongside this file). Each line is
-// `<action> <committed-id>...` — the committed set the spec expects AFTER that
-// step. The adapter replays each trace and, at every step, crashes the engine at
-// every mutating IO of that step's operation (commit / checkpoint) under strict
-// and probabilistic durability, plus crashes recovery itself; after each crash it
-// reopens and asserts the recovered visible rows match the spec's `committed`
-// set (atomic for an in-flight commit), with no duplication and integrity intact
-// — the observable form of the spec's `recoverySafe` invariant.
+// contract (invariant `recoverySafe`): from any reachable durable state recovery
+// reconstructs exactly the committed set. The checkpoint is modeled as a
+// multi-phase, NON-BLOCKING process — a commit may interleave during its unlocked
+// prepare phase and must survive. `mbt_gen.py` exports diverse sequences (commit
+// / checkpointStart / checkpointFillWal / checkpointBackfillDb /
+// checkpointTruncateLog) into `mbt_traces.mbt`.
 //
-// This is the Quint-driven replacement for the hand-written crash fuzzers: the
-// spec supplies the sequences (previously specified manually) and the per-IO
-// crash enumeration supplies the thoroughness.
+// The adapter groups each trace into episodes (a standalone commit, or a
+// checkpoint with the commits that interleaved its prepare phase) and crash-tests
+// each at every mutating IO under strict + probabilistic durability:
+//   - commit episode     -> crash the INSERT; assert atomicity (all-or-nothing).
+//   - checkpoint episode -> crash conn.checkpoint() at every IO; assert the
+//       snapshot set recovers. When commits interleaved, ALSO drive the real
+//       CheckpointStateMachine, freeze it at BeforeAcquireLock (the last unlocked
+//       point), issue the interleaved commits on a 2nd connection, then crash the
+//       locked phase at every IO; assert the snapshot AND the interleaved commits
+//       recover (the concurrency contract).
+//   - full sequence      -> crash recovery itself at every IO; assert convergence.
+// After each crash it reopens and asserts visible rows == the spec's committed
+// set, no duplication, integrity ok — the observable form of `recoverySafe`.
 // ===========================================================================
 
 /// One step of a replayed Quint trace: the action and the committed-id set the
-/// spec expects to be visible after it.
+/// spec expects after it.
 struct MbtStep {
     action: String,
     committed: Vec<i64>,
@@ -13885,8 +13892,13 @@ fn parse_mbt_traces(text: &str) -> Vec<Vec<MbtStep>> {
             continue;
         }
         let mut toks = line.split_whitespace();
-        let action = toks.next().expect("trace line missing action").to_string();
-        let committed = toks.map(|t| t.parse::<i64>().expect("bad committed id")).collect();
+        let action = toks
+            .next()
+            .expect("trace line missing action")
+            .to_string();
+        let committed = toks
+            .map(|t| t.parse::<i64>().expect("bad committed id"))
+            .collect();
         traces
             .last_mut()
             .expect("trace step before any TRACE marker")
@@ -13895,15 +13907,78 @@ fn parse_mbt_traces(text: &str) -> Vec<Vec<MbtStep>> {
     traces
 }
 
+/// A trace grouped into replayable episodes.
+enum MbtEpisode {
+    /// A standalone commit (no checkpoint in flight): the new id, and the
+    /// committed set before/after it.
+    Commit {
+        id: i64,
+        before: Vec<i64>,
+        after: Vec<i64>,
+    },
+    /// A checkpoint plus the commit ids that interleaved its unlocked prepare
+    /// phase. `before` is the committed set at checkpoint start (its snapshot);
+    /// `after` additionally includes the interleaved commits.
+    Checkpoint {
+        interleaved: Vec<i64>,
+        before: Vec<i64>,
+        after: Vec<i64>,
+    },
+}
+
+/// Group a raw trace into episodes (see `MbtEpisode`). Commits seen between a
+/// `checkpointStart` and its `checkpointTruncateLog` are the interleaved set.
+fn mbt_episodes(steps: &[MbtStep]) -> Vec<MbtEpisode> {
+    let mut eps = Vec::new();
+    let mut prev: Vec<i64> = Vec::new();
+    let mut in_ckpt = false;
+    let mut snapshot_before: Vec<i64> = Vec::new();
+    let mut interleaved: Vec<i64> = Vec::new();
+    for step in steps {
+        match step.action.as_str() {
+            "init" => {}
+            "commit" => {
+                let id = *step
+                    .committed
+                    .iter()
+                    .find(|x| !prev.contains(x))
+                    .expect("commit step must add exactly one id");
+                if in_ckpt {
+                    interleaved.push(id);
+                } else {
+                    eps.push(MbtEpisode::Commit {
+                        id,
+                        before: prev.clone(),
+                        after: step.committed.clone(),
+                    });
+                }
+            }
+            "checkpointStart" => {
+                in_ckpt = true;
+                snapshot_before = prev.clone();
+                interleaved.clear();
+            }
+            "checkpointFillWal" | "checkpointBackfillDb" => {}
+            "checkpointTruncateLog" => {
+                in_ckpt = false;
+                eps.push(MbtEpisode::Checkpoint {
+                    interleaved: std::mem::take(&mut interleaved),
+                    before: snapshot_before.clone(),
+                    after: step.committed.clone(),
+                });
+            }
+            other => panic!("unknown trace action {other}"),
+        }
+        prev = step.committed.clone();
+    }
+    eps
+}
+
 /// Aggregated crash outcomes across an MBT run, used for the non-vacuity guards.
 #[derive(Default)]
 struct MbtAgg {
-    /// A fault was actually injected at least once (the IO-fault machinery bit).
     any_faulted: bool,
-    /// Un-fsynced pages dropped under strict (loss_p = 1.0) crashes.
     strict_lost: usize,
-    /// Un-fsynced pages retained under probabilistic (loss_p = 0.5) crashes —
-    /// the path that can surface double-apply / duplication.
     prob_retained: usize,
 }
 
@@ -13917,55 +13992,8 @@ impl MbtAgg {
     }
 }
 
-/// loss probabilities per crash case: one strict (lose all un-fsynced) plus a few
-/// probabilistic (un-fsynced may survive — the duplication-surfacing model).
 fn mbt_loss_probs(prob_seeds: usize) -> impl Iterator<Item = f64> {
     std::iter::once(1.0f64).chain(std::iter::repeat(0.5f64).take(prob_seeds))
-}
-
-/// Build the on-disk state produced by replaying trace `steps[0..upto]` for real
-/// (no crash) on a fresh CrashIO-backed database, and return the open database.
-/// Schema matches the crash fuzzers (a table + secondary index) so
-/// `integrity_check` can catch table/index divergence after recovery.
-fn mbt_build_prefix(
-    path: &str,
-    crash_io: &Arc<super::crash_io::CrashIO>,
-    steps: &[MbtStep],
-    upto: usize,
-) -> Arc<Database> {
-    let db = Database::open_file(crash_io.clone(), path)
-        .unwrap_or_else(|e| panic!("[mbt prefix] open failed: {e:?}"));
-    {
-        let conn = db.connect().unwrap();
-        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
-        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
-            .unwrap();
-        conn.execute("CREATE INDEX idx_v ON t(v)").unwrap();
-        let mut prev: Vec<i64> = Vec::new();
-        for step in steps.iter().take(upto) {
-            match step.action.as_str() {
-                "init" => {}
-                "commit" => {
-                    let id = *step
-                        .committed
-                        .iter()
-                        .find(|id| !prev.contains(id))
-                        .expect("commit step must add exactly one id");
-                    conn.execute(&format!("INSERT INTO t VALUES ({id}, 'v{id}')"))
-                        .unwrap();
-                }
-                "checkpointComplete" | "crashDuringTruncation" => {
-                    conn.checkpoint(CheckpointMode::Passive {
-                        upper_bound_inclusive: None,
-                    })
-                    .unwrap();
-                }
-                other => panic!("[mbt prefix] unknown action {other}"),
-            }
-            prev = step.committed.clone();
-        }
-    }
-    db
 }
 
 /// Visible row ids, sorted (the observable form of the spec's `committed` set).
@@ -13976,7 +14004,7 @@ fn mbt_visible_ids(conn: &Arc<crate::Connection>) -> Vec<i64> {
         .collect()
 }
 
-/// `count(*)` matches the row count (no duplication) and `integrity_check` is ok
+/// `count(*)` matches the row scan (no duplication) and `integrity_check` is ok
 /// (no table/index divergence) after recovery.
 fn mbt_assert_consistent(conn: &Arc<crate::Connection>, n_rows: usize, ctx: &str) {
     let cnt = get_rows(conn, "SELECT count(*) FROM t");
@@ -13993,55 +14021,177 @@ fn mbt_assert_consistent(conn: &Arc<crate::Connection>, n_rows: usize, ctx: &str
     );
 }
 
-/// Crash-test the `commit` at `step_i`: for every IO of the in-flight INSERT
-/// (× loss probabilities), build the prefix fresh, crash the INSERT at that IO,
-/// apply the durability crash, reopen, and assert recovery is **atomic** — the
-/// visible set is exactly the pre-commit set or the post-commit set, never
-/// partial — plus no duplication / integrity ok. Subsumes the commit-path fuzzer
-/// (the in-flight commit after a checkpoint is the header-fused-with-first-frame
-/// write), but driven by a Quint-generated prefix.
+/// Build the on-disk state produced by replaying episodes `eps[0..upto]` for
+/// real (no crash) on a fresh CrashIO-backed database, and return the open db.
+/// Schema matches the crash fuzzers (table + secondary index) so
+/// `integrity_check` can catch table/index divergence after recovery. A
+/// checkpoint episode runs to completion then applies its interleaved commits;
+/// the resulting committed set equals the episode's `after` either way, which is
+/// all a later episode's prefix needs (the during-vs-after distinction matters
+/// only for the concurrency crash test).
+fn mbt_build_prefix(
+    path: &str,
+    crash_io: &Arc<super::crash_io::CrashIO>,
+    eps: &[MbtEpisode],
+    upto: usize,
+) -> Arc<Database> {
+    let db = Database::open_file(crash_io.clone(), path)
+        .unwrap_or_else(|e| panic!("[mbt prefix] open failed: {e:?}"));
+    {
+        let conn = db.connect().unwrap();
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE INDEX idx_v ON t(v)").unwrap();
+        for ep in eps.iter().take(upto) {
+            match ep {
+                MbtEpisode::Commit { id, .. } => {
+                    conn.execute(&format!("INSERT INTO t VALUES ({id}, 'v{id}')"))
+                        .unwrap();
+                }
+                MbtEpisode::Checkpoint { interleaved, .. } => {
+                    conn.checkpoint(CheckpointMode::Passive {
+                        upper_bound_inclusive: None,
+                    })
+                    .unwrap();
+                    for id in interleaved {
+                        conn.execute(&format!("INSERT INTO t VALUES ({id}, 'v{id}')"))
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    }
+    db
+}
+
+/// Drive one checkpoint episode against an open database: start the real
+/// `CheckpointStateMachine`, freeze it at `BeforeAcquireLock` (the last unlocked
+/// yield point), issue the `interleaved` commits on a SECOND connection during
+/// that off-lock window (above the checkpoint's snapshot), then resume to
+/// completion. If `fault` is given it is armed on the resume, so the locked phase
+/// (WAL commit -> backfill -> log/WAL truncate) crashes at that IO. Returns
+/// whether the fault fired (so callers can stop enumerating once it is exhausted).
+fn mbt_run_checkpoint_episode(
+    db: &Arc<Database>,
+    ckpt_conn: &Arc<crate::Connection>,
+    interleaved: &[i64],
+    fault: Option<(&Arc<super::crash_io::CrashIO>, i64)>,
+    ctx: &str,
+) -> bool {
+    let mvstore = db.get_mv_store().clone().unwrap();
+    let pager = ckpt_conn.pager.load().clone();
+    let injector = FixedYieldInjector::new([CheckpointYieldPoint::BeforeAcquireLock.point()]);
+    ckpt_conn.set_yield_injector(Some(injector.clone()));
+    let mut sm = CheckpointStateMachine::new(
+        pager.clone(),
+        mvstore,
+        ckpt_conn.clone(),
+        true,
+        ckpt_conn.get_sync_mode(),
+        CheckpointMode::Passive {
+            upper_bound_inclusive: None,
+        },
+    );
+
+    let mut did_interleave = false;
+    let mut faulted = false;
+    for _ in 0..200_000 {
+        match sm.step(&()) {
+            Ok(TransitionResult::Continue) => {}
+            Ok(TransitionResult::Done(_)) => break,
+            Ok(TransitionResult::Io(io)) => {
+                if !did_interleave && injector.is_empty() {
+                    // Frozen at BeforeAcquireLock (off-lock window): interleave the
+                    // commits on a 2nd connection, arm the fault, release the yield.
+                    ckpt_conn.set_yield_injector(None);
+                    {
+                        let conn2 = db
+                            .connect()
+                            .unwrap_or_else(|e| panic!("[{ctx}] 2nd connect: {e:?}"));
+                        for id in interleaved {
+                            conn2
+                                .execute(&format!("INSERT INTO t VALUES ({id}, 'v{id}')"))
+                                .unwrap_or_else(|e| {
+                                    panic!("[{ctx}] interleaved commit {id}: {e:?}")
+                                });
+                        }
+                    }
+                    if let Some((cio, n)) = fault {
+                        cio.arm_fault_at_io(n);
+                    }
+                    did_interleave = true;
+                    if io.wait(pager.io.as_ref()).is_err() {
+                        faulted = true;
+                        break;
+                    }
+                } else if io.wait(pager.io.as_ref()).is_err() {
+                    faulted = true;
+                    break;
+                }
+            }
+            Err(_) => {
+                faulted = true;
+                break;
+            }
+        }
+    }
+    if let Some((cio, _)) = fault {
+        cio.disarm_fault();
+    }
+    // The injector was already cleared in the freeze branch (it fires exactly
+    // once, before the lock); `did_interleave` proves we reached it. We model a
+    // true crash by dropping the SM without graceful cleanup.
+    drop(sm);
+    assert!(
+        did_interleave,
+        "[{ctx}] checkpoint never froze at BeforeAcquireLock — interleave/coverage missed"
+    );
+    faulted
+}
+
+/// Crash-test a standalone `commit` episode: for every IO of the INSERT (× loss
+/// probabilities), build the prefix fresh, crash the INSERT there, apply the
+/// durability crash, reopen, and assert recovery is **atomic** — visible is
+/// exactly the pre- or post-commit set, never partial.
 fn mbt_crash_test_commit(
     trace_idx: usize,
-    steps: &[MbtStep],
-    step_i: usize,
+    eps: &[MbtEpisode],
+    ep_i: usize,
     new_id: i64,
-    prev_committed: &[i64],
+    before: &[i64],
+    after: &[i64],
     prob_seeds: usize,
     case_seed: &mut u64,
     agg: &mut MbtAgg,
 ) {
     use rand::SeedableRng;
-    let mut before = prev_committed.to_vec();
-    before.sort();
-    let mut after = before.clone();
-    after.push(new_id);
-    after.sort();
-
+    let mut b = before.to_vec();
+    b.sort();
+    let mut a = after.to_vec();
+    a.sort();
     for fault_n in 1..=64i64 {
         let mut faulted_any = false;
         for loss_p in mbt_loss_probs(prob_seeds) {
             let ci = *case_seed;
             *case_seed += 1;
             let ctx = format!(
-                "trace {trace_idx} step {step_i} commit id={new_id} fault_n={fault_n} loss_p={loss_p} case={ci}"
+                "trace {trace_idx} ep {ep_i} commit id={new_id} fault_n={fault_n} loss_p={loss_p} case={ci}"
             );
             let path = format!("/mbt_commit_{ci}.db");
             let crash_io = Arc::new(super::crash_io::CrashIO::new());
-            let db = mbt_build_prefix(&path, &crash_io, steps, step_i);
+            let db = mbt_build_prefix(&path, &crash_io, eps, ep_i);
             let conn = db
                 .connect()
                 .unwrap_or_else(|e| panic!("[{ctx}] connect: {e:?}"));
-
             crash_io.arm_fault_at_io(fault_n);
             let res = conn.execute(&format!("INSERT INTO t VALUES ({new_id}, 'v{new_id}')"));
             crash_io.disarm_fault();
             faulted_any |= res.is_err();
-
             let mut rng = rand::rngs::StdRng::seed_from_u64(ci);
             agg.add(loss_p, crash_io.crash(loss_p, &mut rng));
             drop(conn);
             drop(db);
-
             let db2 = Database::open_file(crash_io.clone(), &path)
                 .unwrap_or_else(|e| panic!("[{ctx}] reopen: {e:?}"));
             let conn2 = db2
@@ -14049,66 +14199,59 @@ fn mbt_crash_test_commit(
                 .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect: {e:?}"));
             let visible = mbt_visible_ids(&conn2);
             assert!(
-                visible == before || visible == after,
-                "[{ctx}] commit not atomic on recovery: visible={visible:?}, expected {before:?} or {after:?}"
+                visible == b || visible == a,
+                "[{ctx}] commit not atomic on recovery: visible={visible:?}, expected {b:?} or {a:?}"
             );
             mbt_assert_consistent(&conn2, visible.len(), &ctx);
         }
         if faulted_any {
             agg.any_faulted = true;
         } else {
-            break; // fault_n exceeded the commit's mutating-IO count
+            break;
         }
     }
 }
 
-/// Crash-test the `checkpoint` at `step_i`: for every IO of the checkpoint
-/// (× loss probabilities), build the prefix fresh, crash the checkpoint at that
-/// IO, apply the durability crash, reopen, and assert recovery reconstructs
-/// **exactly** the committed set (a checkpoint never changes what is committed)
-/// plus no duplication / integrity ok. Subsumes both checkpoint fuzzers (the
-/// per-IO one reaches the `commit_tx` frame-write -> WAL-fsync window the coarse
-/// yield points cannot), driven by a Quint-generated prefix.
+/// Crash-test a `checkpoint` episode WITHOUT interleaving: for every IO of
+/// `conn.checkpoint()` (× loss probabilities), build the prefix fresh, crash the
+/// checkpoint there, reopen, and assert recovery reconstructs exactly the
+/// snapshot set (`before`) — a checkpoint never changes what is committed.
 fn mbt_crash_test_checkpoint(
     trace_idx: usize,
-    steps: &[MbtStep],
-    step_i: usize,
-    committed: &[i64],
+    eps: &[MbtEpisode],
+    ep_i: usize,
+    snapshot: &[i64],
     prob_seeds: usize,
     case_seed: &mut u64,
     agg: &mut MbtAgg,
 ) {
     use rand::SeedableRng;
-    let mut expected = committed.to_vec();
+    let mut expected = snapshot.to_vec();
     expected.sort();
-
     for fault_n in 1..=256i64 {
         let mut faulted_any = false;
         for loss_p in mbt_loss_probs(prob_seeds) {
             let ci = *case_seed;
             *case_seed += 1;
             let ctx = format!(
-                "trace {trace_idx} step {step_i} checkpoint fault_n={fault_n} loss_p={loss_p} case={ci}"
+                "trace {trace_idx} ep {ep_i} checkpoint fault_n={fault_n} loss_p={loss_p} case={ci}"
             );
             let path = format!("/mbt_ckpt_{ci}.db");
             let crash_io = Arc::new(super::crash_io::CrashIO::new());
-            let db = mbt_build_prefix(&path, &crash_io, steps, step_i);
+            let db = mbt_build_prefix(&path, &crash_io, eps, ep_i);
             let conn = db
                 .connect()
                 .unwrap_or_else(|e| panic!("[{ctx}] connect: {e:?}"));
-
             crash_io.arm_fault_at_io(fault_n);
             let res = conn.checkpoint(CheckpointMode::Passive {
                 upper_bound_inclusive: None,
             });
             crash_io.disarm_fault();
             faulted_any |= res.is_err();
-
             let mut rng = rand::rngs::StdRng::seed_from_u64(ci);
             agg.add(loss_p, crash_io.crash(loss_p, &mut rng));
             drop(conn);
             drop(db);
-
             let db2 = Database::open_file(crash_io.clone(), &path)
                 .unwrap_or_else(|e| panic!("[{ctx}] reopen: {e:?}"));
             let conn2 = db2
@@ -14124,20 +14267,85 @@ fn mbt_crash_test_checkpoint(
         if faulted_any {
             agg.any_faulted = true;
         } else {
-            break; // fault_n exceeded the checkpoint's mutating-IO count
+            break;
         }
     }
 }
 
-/// Crash-test **recovery itself** on the full trace: replay the whole sequence to
-/// a recovery-requiring on-disk state, then reopen with a fault armed at every
-/// recovery IO so recovery aborts mid-flight, apply the durability crash, reopen
-/// again cleanly, and assert recovery converges to exactly the committed set.
-/// Subsumes the recovery-path fuzzer; conversion-proof (faults at the IO layer,
-/// so it holds whether recovery is `io.block` or async).
+/// Crash-test a `checkpoint` episode WITH concurrent commits: for every IO of the
+/// checkpoint's locked phase (× loss probabilities), build the prefix fresh,
+/// drive the real state machine, freeze it off-lock, interleave the commits on a
+/// 2nd connection, crash the locked phase there, reopen, and assert recovery
+/// reconstructs the snapshot AND the interleaved commits (`after`). This is the
+/// non-blocking-checkpoint concurrency contract: a commit that lands during the
+/// checkpoint's off-lock window must survive a crash of the checkpoint.
+fn mbt_crash_test_checkpoint_concurrent(
+    trace_idx: usize,
+    eps: &[MbtEpisode],
+    ep_i: usize,
+    interleaved: &[i64],
+    after: &[i64],
+    prob_seeds: usize,
+    case_seed: &mut u64,
+    agg: &mut MbtAgg,
+) {
+    use rand::SeedableRng;
+    let mut expected = after.to_vec();
+    expected.sort();
+    for fault_n in 1..=256i64 {
+        let mut faulted_any = false;
+        for loss_p in mbt_loss_probs(prob_seeds) {
+            let ci = *case_seed;
+            *case_seed += 1;
+            let ctx = format!(
+                "trace {trace_idx} ep {ep_i} concurrent-ckpt fault_n={fault_n} loss_p={loss_p} case={ci}"
+            );
+            let path = format!("/mbt_cc_{ci}.db");
+            let crash_io = Arc::new(super::crash_io::CrashIO::new());
+            let db = mbt_build_prefix(&path, &crash_io, eps, ep_i);
+            let conn = db
+                .connect()
+                .unwrap_or_else(|e| panic!("[{ctx}] connect: {e:?}"));
+            let faulted = mbt_run_checkpoint_episode(
+                &db,
+                &conn,
+                interleaved,
+                Some((&crash_io, fault_n)),
+                &ctx,
+            );
+            faulted_any |= faulted;
+            let mut rng = rand::rngs::StdRng::seed_from_u64(ci);
+            agg.add(loss_p, crash_io.crash(loss_p, &mut rng));
+            drop(conn);
+            drop(db);
+            let db2 = Database::open_file(crash_io.clone(), &path)
+                .unwrap_or_else(|e| panic!("[{ctx}] reopen: {e:?}"));
+            let conn2 = db2
+                .connect()
+                .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect: {e:?}"));
+            let visible = mbt_visible_ids(&conn2);
+            assert_eq!(
+                visible, expected,
+                "[{ctx}] interleaved commit lost or checkpoint corrupted on crash"
+            );
+            mbt_assert_consistent(&conn2, visible.len(), &ctx);
+        }
+        if faulted_any {
+            agg.any_faulted = true;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Crash-test recovery itself on the full sequence: replay the whole trace to a
+/// recovery-requiring state, reopen with a fault armed at every recovery IO so
+/// recovery aborts mid-flight, apply the durability crash, reopen cleanly, and
+/// assert recovery converges to exactly the committed set. Conversion-proof
+/// (faults at the IO layer, so it holds whether recovery is `io.block` or async).
 fn mbt_crash_test_recovery(
     trace_idx: usize,
-    steps: &[MbtStep],
+    eps: &[MbtEpisode],
     committed: &[i64],
     prob_seeds: usize,
     case_seed: &mut u64,
@@ -14146,7 +14354,6 @@ fn mbt_crash_test_recovery(
     use rand::SeedableRng;
     let mut expected = committed.to_vec();
     expected.sort();
-
     for fault_n in 1..=256i64 {
         let mut faulted_any = false;
         for loss_p in mbt_loss_probs(prob_seeds) {
@@ -14157,10 +14364,8 @@ fn mbt_crash_test_recovery(
             );
             let path = format!("/mbt_recovery_{ci}.db");
             let crash_io = Arc::new(super::crash_io::CrashIO::new());
-            // Full sequence to a state that needs recovery work on reopen.
-            drop(mbt_build_prefix(&path, &crash_io, steps, steps.len()));
+            drop(mbt_build_prefix(&path, &crash_io, eps, eps.len()));
 
-            // Reopen #1: recovery runs during open and aborts at its fault_n-th IO.
             crash_io.arm_fault_at_io(fault_n);
             faulted_any |= Database::open_file(crash_io.clone(), &path).is_err();
             crash_io.disarm_fault();
@@ -14168,7 +14373,6 @@ fn mbt_crash_test_recovery(
             let mut rng = rand::rngs::StdRng::seed_from_u64(ci);
             agg.add(loss_p, crash_io.crash(loss_p, &mut rng));
 
-            // Reopen #2 clean: recovery must converge to the committed set.
             let db2 = Database::open_file(crash_io.clone(), &path)
                 .unwrap_or_else(|e| panic!("[{ctx}] second reopen: {e:?}"));
             let conn2 = db2
@@ -14184,23 +14388,14 @@ fn mbt_crash_test_recovery(
         if faulted_any {
             agg.any_faulted = true;
         } else {
-            break; // fault_n exceeded recovery's mutating-IO count
+            break;
         }
     }
 }
 
-/// Model-based crash fuzzer: Quint (`checkpoint.qnt` via `mbt_gen.py`) generates
-/// diverse commit / checkpoint sequences into `mbt_traces.mbt`; this replays each
-/// and, at every step, crashes the engine at **every mutating IO** of that step's
-/// operation (commit / checkpoint) under strict + probabilistic durability, plus
-/// crashes recovery itself on the full sequence. After each crash it reopens and
-/// asserts the recovered, visible rows match the spec's `committed` set (atomic
-/// for an in-flight commit) with no duplication and integrity intact — the
-/// observable form of the spec's `recoverySafe` invariant.
-///
-/// This is the single Quint-driven replacement for the hand-written crash
-/// fuzzers: the spec supplies the sequences (the part that used to be specified
-/// manually) and the per-IO crash enumeration supplies the thoroughness.
+/// Model-based crash fuzzer (see the section header). Quint supplies the
+/// sequences (incl. commits interleaved into a checkpoint's prepare phase); the
+/// adapter supplies per-IO crash thoroughness and the concurrency interleaving.
 #[test]
 fn test_mbt_checkpoint_traces_match_spec() {
     let traces = parse_mbt_traces(include_str!("mbt_traces.mbt"));
@@ -14212,42 +14407,43 @@ fn test_mbt_checkpoint_traces_match_spec() {
     const PROB_SEEDS: usize = 1;
     let mut agg = MbtAgg::default();
     let mut case_seed = 0u64;
+    let mut concurrency_episodes = 0usize;
 
-    for (i, trace) in traces.iter().enumerate() {
-        let mut prev: Vec<i64> = Vec::new();
-        for (step_i, step) in trace.iter().enumerate() {
-            match step.action.as_str() {
-                "init" => {}
-                "commit" => {
-                    let new_id = *step
-                        .committed
-                        .iter()
-                        .find(|id| !prev.contains(id))
-                        .expect("commit step must add exactly one id");
+    for (ti, trace) in traces.iter().enumerate() {
+        let eps = mbt_episodes(trace);
+        for (ei, ep) in eps.iter().enumerate() {
+            match ep {
+                MbtEpisode::Commit { id, before, after } => {
                     mbt_crash_test_commit(
-                        i, trace, step_i, new_id, &prev, PROB_SEEDS, &mut case_seed, &mut agg,
+                        ti, &eps, ei, *id, before, after, PROB_SEEDS, &mut case_seed, &mut agg,
                     );
                 }
-                "checkpointComplete" | "crashDuringTruncation" => {
+                MbtEpisode::Checkpoint {
+                    interleaved,
+                    before,
+                    after,
+                } => {
                     mbt_crash_test_checkpoint(
-                        i,
-                        trace,
-                        step_i,
-                        &step.committed,
-                        PROB_SEEDS,
-                        &mut case_seed,
-                        &mut agg,
+                        ti, &eps, ei, before, PROB_SEEDS, &mut case_seed, &mut agg,
                     );
+                    if !interleaved.is_empty() {
+                        concurrency_episodes += 1;
+                        mbt_crash_test_checkpoint_concurrent(
+                            ti, &eps, ei, interleaved, after, PROB_SEEDS, &mut case_seed, &mut agg,
+                        );
+                    }
                 }
-                other => panic!("trace {i} step {step_i}: unknown action {other}"),
             }
-            prev = step.committed.clone();
         }
-        if let Some(last) = trace.last() {
+        if let Some(last) = eps.last() {
+            let final_committed = match last {
+                MbtEpisode::Commit { after, .. } => after,
+                MbtEpisode::Checkpoint { after, .. } => after,
+            };
             mbt_crash_test_recovery(
-                i,
-                trace,
-                &last.committed,
+                ti,
+                &eps,
+                final_committed,
                 PROB_SEEDS,
                 &mut case_seed,
                 &mut agg,
@@ -14255,9 +14451,9 @@ fn test_mbt_checkpoint_traces_match_spec() {
         }
     }
 
-    // Teeth guards: the fuzzer is only meaningful if faults actually fired, if
-    // strict crashes actually dropped un-fsynced pages, and if probabilistic
-    // crashes actually retained some (the duplication path).
+    // Teeth guards: faults must actually fire; strict crashes must drop pages;
+    // probabilistic crashes must retain some (the duplication path); and at least
+    // one checkpoint episode must have had an interleaved commit (concurrency).
     assert!(agg.any_faulted, "MBT never injected an IO fault — vacuous");
     assert!(
         agg.strict_lost > 0,
@@ -14267,4 +14463,52 @@ fn test_mbt_checkpoint_traces_match_spec() {
         agg.prob_retained > 0,
         "probabilistic crashes never retained an un-fsynced page — duplication path untested"
     );
+    assert!(
+        concurrency_episodes > 0,
+        "no checkpoint episode had an interleaved commit — concurrency contract untested"
+    );
 }
+
+/// Regression (no crash): a commit that lands during a Passive checkpoint's
+/// unlocked prepare phase — fsynced, success returned, but excluded from this
+/// checkpoint's backfill (`snapshot_ts`) — must survive the checkpoint completing
+/// and a reopen. The bug (new with the off-lock checkpoint): the checkpoint
+/// truncated the logical log to 0, destroying that commit's uncheckpointed frame.
+/// Fixed by `LogicalLog::truncate` preserving frames above the checkpoint
+/// boundary. This isolates the loss from any crash mechanics — it is the
+/// checkpoint itself that must not drop the commit.
+#[test]
+fn test_concurrent_commit_during_checkpoint_survives_reopen() {
+    use super::crash_io::CrashIO;
+    let path = "/concurrent_commit_ckpt.db";
+    let crash_io = Arc::new(CrashIO::new());
+    let db = Database::open_file(crash_io.clone(), path).unwrap();
+    {
+        let conn = db.connect().unwrap();
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE INDEX idx_v ON t(v)").unwrap();
+        for i in 1..=7 {
+            conn.execute(&format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+                .unwrap();
+        }
+        // Drive a checkpoint, freeze it off-lock, commit id 8 on a 2nd connection
+        // during that window, then run the checkpoint to completion (no fault).
+        let faulted = mbt_run_checkpoint_episode(&db, &conn, &[8], None, "concurrent-commit");
+        assert!(!faulted, "no fault was armed, yet the episode reported a fault");
+    }
+    drop(db);
+    let db2 = Database::open_file(crash_io.clone(), path).unwrap();
+    let conn2 = db2.connect().unwrap();
+    let ids: Vec<i64> = get_rows(&conn2, "SELECT id FROM t ORDER BY id")
+        .iter()
+        .map(|r| r[0].as_int().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![1, 2, 3, 4, 5, 6, 7, 8],
+        "concurrent commit (8) lost by the checkpoint's log truncation"
+    );
+}
+

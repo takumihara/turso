@@ -958,7 +958,10 @@ impl<Clock: LogicalClock> CheckpointStateMachine<Clock> {
 
     /// Truncate the logical log file
     fn truncate_logical_log(&self) -> Result<Completion> {
-        self.mvstore.storage.truncate()
+        // Pass the published boundary so the log preserves frames for commits
+        // that landed (above this boundary) during the off-lock prepare phase and
+        // were excluded from this checkpoint's backfill.
+        self.mvstore.storage.truncate(self.durable_txid_max_new)
     }
 
     /// Perform a PASSIVE checkpoint on the WAL (WAL->DB backfill).
