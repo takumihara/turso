@@ -23,7 +23,11 @@ use crate::sync::Mutex;
 use crate::Result;
 use rand::Rng;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+
+/// Disarmed sentinel for the IO-fault trigger.
+const FAULT_DISARMED: i64 = -1;
 
 const PAGE_SIZE: usize = 4096;
 type Page = Box<[u8; PAGE_SIZE]>;
@@ -49,9 +53,37 @@ pub struct CrashFile {
     #[allow(dead_code)]
     path: String,
     inner: Mutex<CrashFileInner>,
+    /// When `>= 0`, the 1-based index of the mutating IO (since arming) that
+    /// should fail; `FAULT_DISARMED` otherwise. Shared with `CrashIO`.
+    fault_at: Arc<AtomicI64>,
+    /// Counts mutating IOs (pwrite/sync/truncate) **only while a fault is
+    /// armed**; reset on each arm. Reads never count. Shared with `CrashIO`.
+    armed_io_counter: Arc<AtomicI64>,
 }
 
 impl CrashFile {
+    /// Called at the start of every mutating IO. When a fault is armed and this
+    /// is the armed IO, returns an error so the in-flight operation aborts
+    /// exactly here (the test then applies `crash()` and reopens — modeling a
+    /// process crash at this IO). When disarmed — the common case, including all
+    /// non-fault tests — this is a single relaxed load and early return, so
+    /// there is no unconditional shared-atomic increment on the IO path.
+    fn maybe_fault(&self) -> Result<()> {
+        let target = self.fault_at.load(Ordering::Relaxed);
+        if target < 0 {
+            return Ok(());
+        }
+        let n = self.armed_io_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == target {
+            return Err(crate::error::CompletionError::IOError(
+                std::io::ErrorKind::Other,
+                "crash_io injected IO fault",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     /// Apply a simulated crash: each dirty page independently survives with
     /// probability `1 - loss_probability`; the file size change since the last
     /// sync survives with the same independent coin. Everything resolves to a
@@ -154,6 +186,7 @@ impl File for CrashFile {
     }
 
     fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, c: Completion) -> Result<Completion> {
+        self.maybe_fault()?;
         let buf_len = buffer.len();
         if buf_len == 0 {
             c.complete(0);
@@ -185,6 +218,7 @@ impl File for CrashFile {
     }
 
     fn sync(&self, c: Completion, _sync_type: FileSyncType) -> Result<Completion> {
+        self.maybe_fault()?;
         let mut inner = self.inner.lock();
         inner.durable = inner.live.clone();
         inner.durable_size = inner.live_size;
@@ -194,6 +228,7 @@ impl File for CrashFile {
     }
 
     fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
+        self.maybe_fault()?;
         let mut inner = self.inner.lock();
         if len < inner.live_size {
             let removed: Vec<usize> = inner
@@ -219,6 +254,11 @@ impl File for CrashFile {
 
 pub struct CrashIO {
     files: Arc<Mutex<HashMap<String, Arc<CrashFile>>>>,
+    /// The 1-based mutating-IO index at which to inject a fault, or
+    /// `FAULT_DISARMED`. See `CrashFile::maybe_fault`.
+    fault_at: Arc<AtomicI64>,
+    /// Counts mutating IOs only while a fault is armed (reset on each arm).
+    armed_io_counter: Arc<AtomicI64>,
 }
 
 impl CrashIO {
@@ -226,6 +266,8 @@ impl CrashIO {
     pub fn new() -> Self {
         Self {
             files: Arc::new(Mutex::new(HashMap::default())),
+            fault_at: Arc::new(AtomicI64::new(FAULT_DISARMED)),
+            armed_io_counter: Arc::new(AtomicI64::new(0)),
         }
     }
 
@@ -239,6 +281,21 @@ impl CrashIO {
             total.add(file.apply_crash(loss_probability, rng));
         }
         total
+    }
+
+    /// Arm a fault on the `n`-th (1-based) mutating IO from now: that IO returns
+    /// an error, aborting the in-flight operation exactly there. The caller then
+    /// applies `crash()` and reopens to model a process crash at that IO.
+    /// Resets the armed IO counter. Enumerate `n = 1, 2, …` until the operation
+    /// no longer faults (i.e. `n` exceeded its mutating-IO count).
+    pub fn arm_fault_at_io(&self, n: i64) {
+        self.armed_io_counter.store(0, Ordering::Relaxed);
+        self.fault_at.store(n, Ordering::Relaxed);
+    }
+
+    /// Disarm the IO fault (back to the zero-cost disarmed path).
+    pub fn disarm_fault(&self) {
+        self.fault_at.store(FAULT_DISARMED, Ordering::Relaxed);
     }
 }
 
@@ -273,6 +330,8 @@ impl IO for CrashIO {
                 Arc::new(CrashFile {
                     path: path.to_string(),
                     inner: Mutex::new(CrashFileInner::default()),
+                    fault_at: self.fault_at.clone(),
+                    armed_io_counter: self.armed_io_counter.clone(),
                 }),
             );
         }
@@ -396,5 +455,51 @@ mod crash_io_unit_tests {
         }
         assert!(survived > 0 && lost > 0, "expected a mix: survived={survived} lost={lost}");
         assert_eq!(survived + lost, n_pages);
+    }
+
+    fn try_write(file: &Arc<dyn File>, pos: u64, byte: u8) -> Result<()> {
+        let buf = Arc::new(Buffer::new_temporary(PAGE_SIZE));
+        buf.as_mut_slice().fill(byte);
+        let c = Completion::new_write(|_| {});
+        file.pwrite(pos, buf, c).map(|_| ())
+    }
+
+    fn try_sync(file: &Arc<dyn File>) -> Result<()> {
+        let c = Completion::new_sync(|_| {});
+        file.sync(c, FileSyncType::Fsync).map(|_| ())
+    }
+
+    #[test]
+    fn io_fault_fires_on_armed_nth_mutating_io_and_reads_dont_count() {
+        let io = CrashIO::new();
+        let f = io.open_file("/t", OpenFlags::Create, false).unwrap();
+
+        // Disarmed: every IO succeeds.
+        try_write(&f, 0, 0x01).unwrap();
+        try_sync(&f).unwrap();
+
+        // Arm the 3rd mutating IO. Reads in between must NOT advance the count.
+        io.arm_fault_at_io(3);
+        assert!(try_write(&f, 0, 0x02).is_ok(), "IO 1 should succeed");
+        let _ = read_first_byte(&f, 0); // read: must not count
+        assert!(try_sync(&f).is_ok(), "IO 2 should succeed");
+        let _ = read_first_byte(&f, 0); // read: must not count
+        assert!(
+            try_write(&f, 0, 0x03).is_err(),
+            "IO 3 (the armed one) must fail"
+        );
+
+        // After the fault fired, subsequent IOs still fail only if they hit the
+        // target again — but the count is past it, so they succeed.
+        assert!(try_sync(&f).is_ok(), "IO 4 should succeed (past the armed point)");
+
+        // Disarm restores the zero-cost path.
+        io.disarm_fault();
+        try_write(&f, 0, 0x04).unwrap();
+        try_sync(&f).unwrap();
+
+        // Re-arming resets the counter: the 1st mutating IO now faults.
+        io.arm_fault_at_io(1);
+        assert!(try_write(&f, 0, 0x05).is_err(), "re-armed IO 1 must fail");
     }
 }

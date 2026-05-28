@@ -3642,6 +3642,420 @@ fn test_checkpoint_crash_fuzz_recovers_exact_set() {
     );
 }
 
+/// One case of the commit-path crash fuzzer. Commits `base` rows, runs a
+/// Passive checkpoint (so the in-flight commit is the FIRST write after a log
+/// truncation — the header-fused-with-first-frame path), then crashes an
+/// additional in-flight commit at its `fault_n`-th mutating IO, applies the
+/// durability crash, reopens, and asserts recovery is consistent:
+///   - the `base` committed rows are always present (durable before the fault),
+///   - the in-flight row is all-or-nothing (present iff its log frame became
+///     durable) — never partial,
+///   - no duplication (count(*) matches; integrity_check ok).
+/// Returns whether the in-flight commit actually faulted (so the caller can
+/// stop enumerating once `fault_n` exceeds the commit's mutating-IO count).
+fn crash_fuzz_commit_case(case_idx: u64, fault_n: i64, loss_p: f64, base: i64) -> bool {
+    use super::crash_io::CrashIO;
+    use rand::SeedableRng;
+
+    let ctx = format!("commit case={case_idx} fault_n={fault_n} loss_p={loss_p}");
+    let path = format!("/commit_fuzz_{case_idx}.db");
+    let crash_io: Arc<CrashIO> = Arc::new(CrashIO::new());
+
+    let db = Database::open_file(crash_io.clone(), &path)
+        .unwrap_or_else(|e| panic!("[{ctx}] open failed: {e:?}"));
+    let faulted;
+    {
+        let conn = db.connect().unwrap();
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE INDEX idx_v ON t(v)").unwrap();
+        for i in 1..=base {
+            conn.execute(&format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+                .unwrap();
+        }
+        // Truncate the log so the in-flight commit is the first write (its log
+        // record is fused with the freshly-(re)written header).
+        conn.checkpoint(CheckpointMode::Passive {
+            upper_bound_inclusive: None,
+        })
+        .unwrap_or_else(|e| panic!("[{ctx}] checkpoint failed: {e:?}"));
+
+        // Crash the in-flight commit at its fault_n-th mutating IO. Arming
+        // resets the IO counter, so only this commit's IOs are counted.
+        crash_io.arm_fault_at_io(fault_n);
+        let res = conn.execute(&format!(
+            "INSERT INTO t VALUES ({}, 'v{}')",
+            base + 1,
+            base + 1
+        ));
+        crash_io.disarm_fault();
+        faulted = res.is_err();
+    }
+
+    let mut rng = rand::rngs::StdRng::seed_from_u64(case_idx);
+    crash_io.crash(loss_p, &mut rng);
+    drop(db);
+
+    let db2 = Database::open_file(crash_io.clone(), &path)
+        .unwrap_or_else(|e| panic!("[{ctx}] reopen failed: {e:?}"));
+    let conn2 = db2
+        .connect()
+        .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect failed: {e:?}"));
+
+    let rows = get_rows(&conn2, "SELECT id, v FROM t ORDER BY id");
+    assert!(
+        rows.len() == base as usize || rows.len() == base as usize + 1,
+        "[{ctx}] expected {base} or {} rows, got {} (atomicity violated / duplication)",
+        base + 1,
+        rows.len()
+    );
+    for i in 0..(base as usize) {
+        let id = (i as i64) + 1;
+        assert_eq!(rows[i][0].as_int().unwrap(), id, "[{ctx}] base row id");
+        assert_eq!(
+            rows[i][1].to_string(),
+            format!("v{id}"),
+            "[{ctx}] base row v"
+        );
+    }
+    if rows.len() == base as usize + 1 {
+        assert_eq!(
+            rows[base as usize][0].as_int().unwrap(),
+            base + 1,
+            "[{ctx}] in-flight row id"
+        );
+        assert_eq!(
+            rows[base as usize][1].to_string(),
+            format!("v{}", base + 1),
+            "[{ctx}] in-flight row v"
+        );
+    }
+    let cnt = get_rows(&conn2, "SELECT count(*) FROM t");
+    assert_eq!(
+        cnt[0][0].as_int().unwrap(),
+        rows.len() as i64,
+        "[{ctx}] count(*) mismatch — duplicated rows?"
+    );
+    let ic = get_rows(&conn2, "PRAGMA integrity_check");
+    assert_eq!(
+        ic[0][0].to_string(),
+        "ok",
+        "[{ctx}] integrity_check failed: {ic:?}"
+    );
+    faulted
+}
+
+/// Crash fuzzer for the COMMIT path: crash an in-flight commit at every one of
+/// its mutating IOs (under strict and probabilistic durability), reopen, and
+/// assert atomicity (all-or-nothing) + no duplication + integrity. This drives
+/// the commit through the log-append -> log-fsync window — including the
+/// first-write header-fused-with-frame write — which the checkpoint fuzzer
+/// cannot reach (it only crashes the checkpoint state machine).
+#[test]
+fn test_commit_crash_fuzz_atomic_and_recovers() {
+    let base = 4i64;
+    let mut case_idx = 0u64;
+    let mut any_faulted = false;
+    // Enumerate the in-flight commit's mutating IOs until a fault point past
+    // its IO count no longer fires (safety bound well above a commit's IO count).
+    for fault_n in 1..=40i64 {
+        let mut faulted_any = false;
+        for &loss_p in &[1.0f64, 0.5] {
+            let faulted = crash_fuzz_commit_case(case_idx, fault_n, loss_p, base);
+            case_idx += 1;
+            faulted_any |= faulted;
+        }
+        if faulted_any {
+            any_faulted = true;
+        } else {
+            // fault_n exceeded the commit's mutating-IO count for both
+            // probabilities — every IO has now been crash-tested.
+            break;
+        }
+    }
+    assert!(
+        any_faulted,
+        "the commit fuzzer never injected a fault — vacuous (commit issued no countable IOs?)"
+    );
+}
+
+/// One case of the per-IO checkpoint crash fuzzer. Commits `n` rows, then drives
+/// a Passive checkpoint with a fault armed at its `fault_n`-th mutating IO,
+/// applies the durability crash, reopens, and asserts recovery reconstructs
+/// exactly the `n` committed rows (no loss, no dup, integrity ok). Returns
+/// whether the checkpoint faulted at `fault_n`.
+///
+/// Unlike `test_checkpoint_crash_fuzz_recovers_exact_set` (which crashes at
+/// state-machine yield points), this crashes at every *IO*, so it reaches the
+/// boundaries INSIDE a single state — in particular `commit_tx`'s WAL-commit-
+/// frame write and the WAL fsync, the atomicity window the coarse yield points
+/// cannot freeze between.
+fn crash_fuzz_checkpoint_io_case(case_idx: u64, fault_n: i64, loss_p: f64, n: i64) -> bool {
+    use super::crash_io::CrashIO;
+    use rand::SeedableRng;
+
+    let ctx = format!("ckpt-io case={case_idx} fault_n={fault_n} loss_p={loss_p}");
+    let path = format!("/ckpt_io_fuzz_{case_idx}.db");
+    let crash_io: Arc<CrashIO> = Arc::new(CrashIO::new());
+
+    let db = Database::open_file(crash_io.clone(), &path)
+        .unwrap_or_else(|e| panic!("[{ctx}] open failed: {e:?}"));
+    let faulted;
+    {
+        let conn = db.connect().unwrap();
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE INDEX idx_v ON t(v)").unwrap();
+        for i in 1..=n {
+            conn.execute(&format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+                .unwrap();
+        }
+
+        let mvstore = db.get_mv_store().clone().unwrap();
+        let pager = conn.pager.load().clone();
+        let mut sm = CheckpointStateMachine::new(
+            pager.clone(),
+            mvstore,
+            conn.clone(),
+            true,
+            conn.get_sync_mode(),
+            CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            },
+        );
+        // Arm after setup so only the checkpoint's IOs are counted.
+        crash_io.arm_fault_at_io(fault_n);
+        let mut faulted_local = false;
+        for _ in 0..200_000 {
+            match sm.step(&()) {
+                Ok(TransitionResult::Continue) => {}
+                Ok(TransitionResult::Done(_)) => break,
+                Ok(TransitionResult::Io(io)) => {
+                    if io.wait(pager.io.as_ref()).is_err() {
+                        faulted_local = true;
+                        break;
+                    }
+                }
+                Err(_) => {
+                    faulted_local = true;
+                    break;
+                }
+            }
+        }
+        crash_io.disarm_fault();
+        drop(sm);
+        faulted = faulted_local;
+    }
+
+    let mut rng = rand::rngs::StdRng::seed_from_u64(case_idx);
+    crash_io.crash(loss_p, &mut rng);
+    drop(db);
+
+    let db2 = Database::open_file(crash_io.clone(), &path)
+        .unwrap_or_else(|e| panic!("[{ctx}] reopen failed: {e:?}"));
+    let conn2 = db2
+        .connect()
+        .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect failed: {e:?}"));
+
+    let rows = get_rows(&conn2, "SELECT id, v FROM t ORDER BY id");
+    assert_eq!(
+        rows.len() as i64,
+        n,
+        "[{ctx}] expected {n} rows, got {} (loss or duplication)",
+        rows.len()
+    );
+    for (i, row) in rows.iter().enumerate() {
+        let id = (i as i64) + 1;
+        assert_eq!(row[0].as_int().unwrap(), id, "[{ctx}] row id");
+        assert_eq!(row[1].to_string(), format!("v{id}"), "[{ctx}] row v");
+    }
+    let cnt = get_rows(&conn2, "SELECT count(*) FROM t");
+    assert_eq!(
+        cnt[0][0].as_int().unwrap(),
+        n,
+        "[{ctx}] count(*) mismatch — duplicated rows?"
+    );
+    let ic = get_rows(&conn2, "PRAGMA integrity_check");
+    assert_eq!(
+        ic[0][0].to_string(),
+        "ok",
+        "[{ctx}] integrity_check failed: {ic:?}"
+    );
+    faulted
+}
+
+/// Per-IO checkpoint crash fuzzer: crash a Passive checkpoint at every one of
+/// its mutating IOs (strict + probabilistic durability), reopen, assert the
+/// exact committed set recovers. Reaches the `commit_tx` frame-write -> WAL
+/// fsync window (#1) that the state-boundary yield-point fuzzer cannot.
+#[test]
+fn test_checkpoint_io_crash_fuzz_recovers_exact_set() {
+    let n = 6i64;
+    let mut case_idx = 0u64;
+    let mut any_faulted = false;
+    for fault_n in 1..=200i64 {
+        let mut faulted_any = false;
+        for &loss_p in &[1.0f64, 0.5] {
+            let faulted = crash_fuzz_checkpoint_io_case(case_idx, fault_n, loss_p, n);
+            case_idx += 1;
+            faulted_any |= faulted;
+        }
+        if faulted_any {
+            any_faulted = true;
+        } else {
+            break;
+        }
+    }
+    assert!(
+        any_faulted,
+        "the per-IO checkpoint fuzzer never injected a fault — vacuous"
+    );
+}
+
+/// One case of the recovery crash fuzzer. Builds a durable on-disk state that
+/// requires real recovery work on reopen — a completed Passive checkpoint
+/// (committed WAL + header-only log) followed by `extra` more commits (log
+/// frames above the boundary) — then reopens with a fault armed at the
+/// `fault_n`-th recovery IO so recovery aborts mid-flight, applies the
+/// durability crash, and reopens AGAIN cleanly. Recovery must converge to the
+/// exact `base + extra` committed rows on the second reopen: recovery's own
+/// multi-step disk sequence (WAL->DB backfill, DB fsync, fresh log header, WAL
+/// truncate, log replay) must be crash-safe and resumable.
+///
+/// This is conversion-proof: it crashes at the IO layer, so it works whether
+/// recovery is straight-line `io.block` code or an async state machine.
+/// Returns whether the first reopen actually faulted at `fault_n`.
+fn crash_fuzz_recovery_case(case_idx: u64, fault_n: i64, loss_p: f64, base: i64, extra: i64) -> bool {
+    use super::crash_io::CrashIO;
+    use rand::SeedableRng;
+
+    let ctx = format!("recovery case={case_idx} fault_n={fault_n} loss_p={loss_p}");
+    let path = format!("/recovery_fuzz_{case_idx}.db");
+    let total = base + extra;
+    let crash_io: Arc<CrashIO> = Arc::new(CrashIO::new());
+
+    // Setup: leave a recovery-requiring on-disk state.
+    {
+        let db = Database::open_file(crash_io.clone(), &path)
+            .unwrap_or_else(|e| panic!("[{ctx}] setup open failed: {e:?}"));
+        let conn = db.connect().unwrap();
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE INDEX idx_v ON t(v)").unwrap();
+        for i in 1..=base {
+            conn.execute(&format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+                .unwrap();
+        }
+        // Run a Passive checkpoint to completion: WAL holds committed frames,
+        // log is reclaimed to a header. Reopen must reconcile the committed WAL.
+        let mvstore = db.get_mv_store().clone().unwrap();
+        let pager = conn.pager.load().clone();
+        let mut sm = CheckpointStateMachine::new(
+            pager.clone(),
+            mvstore,
+            conn.clone(),
+            true,
+            conn.get_sync_mode(),
+            CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            },
+        );
+        for _ in 0..200_000 {
+            match sm.step(&()) {
+                Ok(TransitionResult::Continue) => {}
+                Ok(TransitionResult::Done(_)) => break,
+                Ok(TransitionResult::Io(io)) => io
+                    .wait(pager.io.as_ref())
+                    .unwrap_or_else(|e| panic!("[{ctx}] setup checkpoint io: {e:?}")),
+                Err(e) => panic!("[{ctx}] setup checkpoint failed: {e:?}"),
+            }
+        }
+        drop(sm);
+        // More commits append fresh log frames above the durable boundary, so
+        // reopen must ALSO replay the logical log on top of the WAL reconcile.
+        for i in (base + 1)..=total {
+            conn.execute(&format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+                .unwrap();
+        }
+        drop(conn);
+        drop(db);
+    }
+
+    // Reopen #1: recovery runs during open and aborts at its fault_n-th IO.
+    crash_io.arm_fault_at_io(fault_n);
+    let faulted = Database::open_file(crash_io.clone(), &path).is_err();
+    crash_io.disarm_fault();
+
+    // Crash: drop un-fsynced writes from the partially-applied recovery.
+    let mut rng = rand::rngs::StdRng::seed_from_u64(case_idx);
+    crash_io.crash(loss_p, &mut rng);
+
+    // Reopen #2 clean: recovery must now run to completion and converge.
+    let db2 = Database::open_file(crash_io.clone(), &path)
+        .unwrap_or_else(|e| panic!("[{ctx}] second reopen failed: {e:?}"));
+    let conn2 = db2
+        .connect()
+        .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect failed: {e:?}"));
+
+    let rows = get_rows(&conn2, "SELECT id, v FROM t ORDER BY id");
+    assert_eq!(
+        rows.len() as i64,
+        total,
+        "[{ctx}] expected {total} rows, got {} (recovery lost or duplicated data)",
+        rows.len()
+    );
+    for (i, row) in rows.iter().enumerate() {
+        let id = (i as i64) + 1;
+        assert_eq!(row[0].as_int().unwrap(), id, "[{ctx}] row id");
+        assert_eq!(row[1].to_string(), format!("v{id}"), "[{ctx}] row v");
+    }
+    let cnt = get_rows(&conn2, "SELECT count(*) FROM t");
+    assert_eq!(
+        cnt[0][0].as_int().unwrap(),
+        total,
+        "[{ctx}] count(*) mismatch — duplicated rows?"
+    );
+    let ic = get_rows(&conn2, "PRAGMA integrity_check");
+    assert_eq!(
+        ic[0][0].to_string(),
+        "ok",
+        "[{ctx}] integrity_check failed: {ic:?}"
+    );
+    faulted
+}
+
+/// Crash fuzzer for the RECOVERY path: crash recovery itself at every one of its
+/// mutating IOs (strict + probabilistic durability), then reopen cleanly and
+/// assert recovery converges to the exact committed set. Recovery's multi-step
+/// disk sequence must be crash-safe and resumable. Conversion-proof — operates
+/// at the IO layer, so it holds whether recovery is `io.block` or async.
+#[test]
+fn test_recovery_crash_fuzz_converges() {
+    let (base, extra) = (4i64, 3i64);
+    let mut case_idx = 0u64;
+    let mut any_faulted = false;
+    for fault_n in 1..=200i64 {
+        let mut faulted_any = false;
+        for &loss_p in &[1.0f64, 0.5] {
+            let faulted = crash_fuzz_recovery_case(case_idx, fault_n, loss_p, base, extra);
+            case_idx += 1;
+            faulted_any |= faulted;
+        }
+        if faulted_any {
+            any_faulted = true;
+        } else {
+            break;
+        }
+    }
+    assert!(
+        any_faulted,
+        "the recovery fuzzer never injected a fault — recovery did no mutating IO (vacuous)"
+    );
+}
+
 /// What this test checks: if one checkpoint makes a unique-index delete durable in the B-tree
 /// but fails before MVCC cleanup finishes, a later checkpoint retry must not try to delete that
 /// same unique key again.
