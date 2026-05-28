@@ -1154,6 +1154,91 @@ fn test_recovery_checkpoint_then_more_writes() {
     assert_eq!(rows[2][1].to_string(), "c");
 }
 
+/// What this test checks: a *Passive* checkpoint leaves a non-empty WAL plus a
+/// truncated logical log; commits after it append fresh log frames above the
+/// durable boundary. After a restart, recovery must BOTH reconcile the
+/// committed WAL (rows durable at checkpoint time) AND replay the log frames
+/// above the boundary (rows committed afterwards), with no loss or duplication.
+/// Why this matters: this is the realistic auto-checkpoint steady state. The
+/// Truncate analog (`test_recovery_checkpoint_then_more_writes`) empties the
+/// WAL, so it never exercises non-empty-WAL reconcile + log replay together.
+/// Constructed purely from on-disk artifacts, so it does not depend on whether
+/// recovery is blocking or async.
+#[turso_macros::test(encryption)]
+fn test_recovery_passive_checkpoint_then_more_writes() {
+    let mut db = MvccTestDbNoConn::new_maybe_encrypted(encrypted);
+    let db_path = db.path.as_ref().unwrap().clone();
+    let wal_path = wal_path_for_db(&db_path);
+    {
+        let conn = db.connect();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+        conn.execute("INSERT INTO t VALUES (2, 'b')").unwrap();
+        // Passive: backfill WAL -> DB, leave the WAL non-empty, truncate the
+        // logical log to 0.
+        conn.checkpoint(CheckpointMode::Passive {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+        assert!(
+            wal_path.metadata().map(|m| m.len()).unwrap_or(0) > 0,
+            "Passive checkpoint must leave a non-empty WAL"
+        );
+        // These commits append fresh log frames above the durable boundary.
+        conn.execute("INSERT INTO t VALUES (3, 'c')").unwrap();
+        conn.execute("INSERT INTO t VALUES (4, 'd')").unwrap();
+    }
+
+    db.restart();
+    let conn = db.connect();
+    let rows = get_rows(&conn, "SELECT id, v FROM t ORDER BY id");
+    let expected = [(1, "a"), (2, "b"), (3, "c"), (4, "d")];
+    assert_eq!(rows.len(), expected.len());
+    for (row, (id, v)) in rows.iter().zip(expected) {
+        assert_eq!(row[0].as_int().unwrap(), id);
+        assert_eq!(row[1].to_string(), v);
+    }
+}
+
+/// What this test checks: a *Passive* checkpoint with no subsequent writes
+/// leaves the pure Case-2 startup shape (committed WAL + truncated/NoLog log).
+/// Recovery must reconcile it AND be idempotent — a second restart with no
+/// intervening writes must reproduce the identical state, never re-corrupting
+/// or double-applying. The first restart reconciles + truncates the WAL, so the
+/// second restart boots from the post-reconciliation image; both must agree.
+/// Why this matters: recovery's multi-step disk sequence (backfill, fsync,
+/// fresh-header write, WAL truncate) runs again on every boot; re-running it
+/// must converge. Complements `test_passive_checkpoint_interrupted_*`, which
+/// reaches Case 2 mid-checkpoint, by reaching it via the completed primitive.
+#[turso_macros::test(encryption)]
+fn test_recovery_passive_checkpoint_no_writes_idempotent() {
+    let mut db = MvccTestDbNoConn::new_maybe_encrypted(encrypted);
+    {
+        let conn = db.connect();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+        conn.execute("INSERT INTO t VALUES (2, 'b')").unwrap();
+        conn.checkpoint(CheckpointMode::Passive {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    }
+
+    let expected = [(1, "a"), (2, "b")];
+    for pass in 0..2 {
+        db.restart();
+        let conn = db.connect();
+        let rows = get_rows(&conn, "SELECT id, v FROM t ORDER BY id");
+        assert_eq!(rows.len(), expected.len(), "pass {pass}: row count");
+        for (row, (id, v)) in rows.iter().zip(expected) {
+            assert_eq!(row[0].as_int().unwrap(), id, "pass {pass}: id");
+            assert_eq!(row[1].to_string(), v, "pass {pass}: v");
+        }
+    }
+}
+
 /// This test checks that after MVCC restart, the auto-indexes for PRIMARY KEY and UNIQUE
 /// constraints stay associated with the columns they were created for.
 #[test]
