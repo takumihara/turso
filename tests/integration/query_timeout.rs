@@ -1,4 +1,5 @@
-use crate::common::TempDatabase;
+use crate::common::{limbo_exec_rows, TempDatabase};
+use rusqlite::types::Value as RValue;
 use std::time::Duration;
 use turso_core::vdbe::StepResult;
 
@@ -40,6 +41,28 @@ fn query_timeout_allows_short_running_query(tmp_db: TempDatabase) -> anyhow::Res
     assert!(
         matches!(result, StepResult::Done),
         "expected done, got {result:?}"
+    );
+    Ok(())
+}
+
+#[turso_macros::test]
+fn generate_series_with_null_stop_terminates(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    // A NULL stop is an empty series in SQLite. The bug scanned up to a huge default
+    // upper bound while filtering out every row, so the query never terminated. A short
+    // timeout turns that hang into an observable Interrupt instead of hanging the suite.
+    conn.set_query_timeout(Duration::from_millis(100));
+
+    let mut stmt = conn.prepare("SELECT * FROM generate_series(1, NULL);")?;
+    let result = run_until_terminal(&mut stmt)?;
+    assert!(
+        matches!(result, StepResult::Done),
+        "generate_series(1, NULL) should finish immediately, got {result:?}"
+    );
+
+    assert_eq!(
+        limbo_exec_rows(&conn, "SELECT count(*) FROM generate_series(1, NULL);"),
+        vec![vec![RValue::Integer(0)]]
     );
     Ok(())
 }
