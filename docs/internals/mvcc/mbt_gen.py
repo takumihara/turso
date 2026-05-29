@@ -45,6 +45,10 @@ def gen_trace(seed: int):
     lines = []
     for st in d["states"]:
         action = st["mbt::actionTaken"]
+        # Tag the checkpoint's mode onto its start action so the adapter replays
+        # the right CheckpointMode (passive/full/restart/truncate).
+        if action == "checkpointStart":
+            action = f"checkpointStart:{st['ckptMode']}"
         committed = ints_of(st["committed"])
         lines.append(" ".join([action] + [str(i) for i in committed]))
     return lines

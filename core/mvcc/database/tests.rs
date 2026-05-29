@@ -13918,12 +13918,30 @@ enum MbtEpisode {
     },
     /// A checkpoint plus the commit ids that interleaved its unlocked prepare
     /// phase. `before` is the committed set at checkpoint start (its snapshot);
-    /// `after` additionally includes the interleaved commits.
+    /// `after` additionally includes the interleaved commits. `mode` is the
+    /// checkpoint mode the trace chose (passive/full/restart/truncate); only
+    /// passive permits interleaved commits (the model gates the others).
     Checkpoint {
         interleaved: Vec<i64>,
         before: Vec<i64>,
         after: Vec<i64>,
+        mode: String,
     },
+}
+
+/// Map a trace's mode tag to the engine `CheckpointMode`.
+fn mbt_checkpoint_mode(mode: &str) -> CheckpointMode {
+    match mode {
+        "passive" => CheckpointMode::Passive {
+            upper_bound_inclusive: None,
+        },
+        "full" => CheckpointMode::Full,
+        "restart" => CheckpointMode::Restart,
+        "truncate" => CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        },
+        other => panic!("unknown checkpoint mode '{other}'"),
+    }
 }
 
 /// Group a raw trace into episodes (see `MbtEpisode`). Commits seen between a
@@ -13934,8 +13952,10 @@ fn mbt_episodes(steps: &[MbtStep]) -> Vec<MbtEpisode> {
     let mut in_ckpt = false;
     let mut snapshot_before: Vec<i64> = Vec::new();
     let mut interleaved: Vec<i64> = Vec::new();
+    let mut ckpt_mode = String::new();
     for step in steps {
-        match step.action.as_str() {
+        let action = step.action.as_str();
+        match action {
             "init" => {}
             "commit" => {
                 let id = *step
@@ -13953,10 +13973,14 @@ fn mbt_episodes(steps: &[MbtStep]) -> Vec<MbtEpisode> {
                     });
                 }
             }
-            "checkpointStart" => {
+            a if a.starts_with("checkpointStart") => {
                 in_ckpt = true;
                 snapshot_before = prev.clone();
                 interleaved.clear();
+                ckpt_mode = a
+                    .strip_prefix("checkpointStart:")
+                    .unwrap_or("passive")
+                    .to_string();
             }
             "checkpointFillWal" | "checkpointBackfillDb" => {}
             "checkpointTruncateLog" => {
@@ -13965,6 +13989,7 @@ fn mbt_episodes(steps: &[MbtStep]) -> Vec<MbtEpisode> {
                     interleaved: std::mem::take(&mut interleaved),
                     before: snapshot_before.clone(),
                     after: step.committed.clone(),
+                    mode: std::mem::take(&mut ckpt_mode),
                 });
             }
             other => panic!("unknown trace action {other}"),
@@ -14052,11 +14077,10 @@ fn mbt_build_prefix(
                     conn.execute(&format!("INSERT INTO t VALUES ({id}, 'v{id}')"))
                         .unwrap();
                 }
-                MbtEpisode::Checkpoint { interleaved, .. } => {
-                    conn.checkpoint(CheckpointMode::Passive {
-                        upper_bound_inclusive: None,
-                    })
-                    .unwrap();
+                MbtEpisode::Checkpoint {
+                    interleaved, mode, ..
+                } => {
+                    conn.checkpoint(mbt_checkpoint_mode(mode)).unwrap();
                     for id in interleaved {
                         conn.execute(&format!("INSERT INTO t VALUES ({id}, 'v{id}')"))
                             .unwrap();
@@ -14287,15 +14311,17 @@ fn mbt_crash_test_commit(
     }
 }
 
-/// Crash-test a `checkpoint` episode WITHOUT interleaving: for every IO of
-/// `conn.checkpoint()` (× loss probabilities), build the prefix fresh, crash the
-/// checkpoint there, reopen, and assert recovery reconstructs exactly the
-/// snapshot set (`before`) — a checkpoint never changes what is committed.
+/// Crash-test a `checkpoint` episode WITHOUT interleaving, in its trace-chosen
+/// `mode` (passive/full/restart/truncate): for every IO of `conn.checkpoint(mode)`
+/// (× loss probabilities), build the prefix fresh, crash the checkpoint there,
+/// reopen, and assert recovery reconstructs exactly the snapshot set (`before`) —
+/// a checkpoint never changes what is committed, whatever its WAL handling.
 fn mbt_crash_test_checkpoint(
     trace_idx: usize,
     eps: &[MbtEpisode],
     ep_i: usize,
     snapshot: &[i64],
+    mode: &str,
     prob_seeds: usize,
     case_seed: &mut u64,
     agg: &mut MbtAgg,
@@ -14309,7 +14335,7 @@ fn mbt_crash_test_checkpoint(
             let ci = *case_seed;
             *case_seed += 1;
             let ctx = format!(
-                "trace {trace_idx} ep {ep_i} checkpoint fault_n={fault_n} loss_p={loss_p} case={ci}"
+                "trace {trace_idx} ep {ep_i} checkpoint({mode}) fault_n={fault_n} loss_p={loss_p} case={ci}"
             );
             let path = format!("/mbt_ckpt_{ci}.db");
             let crash_io = Arc::new(super::crash_io::CrashIO::new());
@@ -14318,9 +14344,7 @@ fn mbt_crash_test_checkpoint(
                 .connect()
                 .unwrap_or_else(|e| panic!("[{ctx}] connect: {e:?}"));
             crash_io.arm_fault_at_io(fault_n);
-            let res = conn.checkpoint(CheckpointMode::Passive {
-                upper_bound_inclusive: None,
-            });
+            let res = conn.checkpoint(mbt_checkpoint_mode(mode));
             crash_io.disarm_fault();
             faulted_any |= res.is_err();
             let mut rng = rand::rngs::StdRng::seed_from_u64(ci);
@@ -14532,12 +14556,20 @@ fn test_mbt_checkpoint_traces_match_spec() {
                 MbtEpisode::Checkpoint {
                     interleaved,
                     before,
+                    mode,
                     ..
                 } => {
                     mbt_crash_test_checkpoint(
-                        ti, &eps, ei, before, PROB_SEEDS, &mut case_seed, &mut agg,
+                        ti, &eps, ei, before, mode, PROB_SEEDS, &mut case_seed, &mut agg,
                     );
                     if !interleaved.is_empty() {
+                        // The model only permits interleaved commits during a
+                        // passive (non-blocking) checkpoint; the concurrency sweep
+                        // drives a passive SM accordingly.
+                        assert_eq!(
+                            mode, "passive",
+                            "trace {ti} ep {ei}: interleaved commits during a non-passive checkpoint"
+                        );
                         concurrency_episodes += 1;
                         mbt_crash_test_checkpoint_concurrent(
                             ti, &eps, ei, interleaved, before, PROB_SEEDS, &mut case_seed, &mut agg,

@@ -55,11 +55,19 @@ module checkpoint {
   var boundary: Tx
   var nextTs: Tx
 
-  // --- in-progress (non-blocking) checkpoint ---
+  // --- in-progress checkpoint ---
   // ckptPhase: "idle" | "started" | "walFilled" | "dbBackfilled"
   var ckptPhase: str
   var ckptSnapshot: Set[Tx] // log frames THIS checkpoint will backfill + truncate
   var ckptBoundary: Tx      // boundary THIS checkpoint will publish
+  // The mode of the in-flight checkpoint: "passive" | "full" | "restart" |
+  // "truncate" ("" when idle). Only "passive" is non-blocking; the others block
+  // writers for the whole checkpoint, so a commit can interleave a "passive"
+  // checkpoint's prepare phase but not the others'. The mode also drives WAL
+  // handling in the engine (Restart/Truncate reset/zero the WAL); that is the
+  // adapter's concern — the model just generates the mode and the interleaving it
+  // permits, and the adapter replays each mode against the real checkpoint.
+  var ckptMode: str
 
   pure val backfillBeforeTruncate = true
 
@@ -78,16 +86,16 @@ module checkpoint {
     ckptPhase' = "idle",
     ckptSnapshot' = Set(),
     ckptBoundary' = 0,
+    ckptMode' = "",
   }
 
   // A new transaction commits: its record is appended to the (fsynced) logical
   // log and reported committed. Allowed while NO checkpoint runs ("idle") and
-  // during the checkpoint's unlocked prepare phase ("started") — the off-lock
-  // window where the engine still accepts writers. It lands above the in-flight
-  // checkpoint's snapshot and must survive. The brief locked phase (walFilled /
-  // dbBackfilled) is exclusive, so no commit interleaves there.
+  // during a PASSIVE checkpoint's unlocked prepare phase ("started") — the
+  // off-lock window where the engine still accepts writers. Full/Restart/Truncate
+  // block writers for the whole checkpoint, so no commit interleaves them.
   action commit = all {
-    ckptPhase == "idle" or ckptPhase == "started",
+    ckptPhase == "idle" or (ckptPhase == "started" and ckptMode == "passive"),
     committed' = committed.union(Set(nextTs)),
     logFrames' = logFrames.union(Set(nextTs)),
     nextTs' = nextTs + 1,
@@ -97,22 +105,28 @@ module checkpoint {
     ckptPhase' = ckptPhase,
     ckptSnapshot' = ckptSnapshot,
     ckptBoundary' = ckptBoundary,
+    ckptMode' = ckptMode,
   }
 
-  // Begin a checkpoint: snapshot the current log frames + the boundary it will
-  // publish. One checkpoint at a time.
-  action checkpointStart = all {
-    ckptPhase == "idle",
-    logFrames != Set(),
-    ckptPhase' = "started",
-    ckptSnapshot' = logFrames,
-    ckptBoundary' = nextTs - 1,
-    committed' = committed,
-    db' = db,
-    wal' = wal,
-    logFrames' = logFrames,
-    boundary' = boundary,
-    nextTs' = nextTs,
+  // Begin a checkpoint in one of the four modes (chosen nondeterministically):
+  // snapshot the current log frames + the boundary it will publish. One
+  // checkpoint at a time.
+  action checkpointStart = {
+    nondet m = Set("passive", "full", "restart", "truncate").oneOf()
+    all {
+      ckptPhase == "idle",
+      logFrames != Set(),
+      ckptPhase' = "started",
+      ckptMode' = m,
+      ckptSnapshot' = logFrames,
+      ckptBoundary' = nextTs - 1,
+      committed' = committed,
+      db' = db,
+      wal' = wal,
+      logFrames' = logFrames,
+      boundary' = boundary,
+      nextTs' = nextTs,
+    }
   }
 
   // Phase 1: write + fsync the snapshot's commit frames into the WAL.
@@ -127,6 +141,7 @@ module checkpoint {
     nextTs' = nextTs,
     ckptSnapshot' = ckptSnapshot,
     ckptBoundary' = ckptBoundary,
+    ckptMode' = ckptMode,
   }
 
   // Phase 2: backfill the snapshot into the DB file + fsync it.
@@ -141,6 +156,7 @@ module checkpoint {
     nextTs' = nextTs,
     ckptSnapshot' = ckptSnapshot,
     ckptBoundary' = ckptBoundary,
+    ckptMode' = ckptMode,
   }
 
   // Phase 3 (final): truncate the logical log, removing ONLY this checkpoint's
@@ -155,6 +171,7 @@ module checkpoint {
     boundary' = ckptBoundary,
     ckptSnapshot' = Set(),
     ckptBoundary' = 0,
+    ckptMode' = "",
     committed' = committed,
     db' = db,
     wal' = wal,
@@ -175,23 +192,15 @@ module checkpoint {
   val recoverySafe =
     recovered(db, wal, logFrames) == committed
 
-  // Example traces (`quint test`). A commit interleaved mid-checkpoint must
-  // survive; recoverySafe holds at the end (and, via `quint run`, at every step).
+  // Example smoke trace (`quint test`): a checkpoint (mode chosen
+  // nondeterministically) recovers safely. The richer coverage — every mode,
+  // commits interleaved into a passive checkpoint, crashes at every point — comes
+  // from `quint run --invariant=recoverySafe` and the MBT adapter that replays
+  // generated traces against the real engine.
   run sequentialCheckpointTest =
     init
       .then(commit)
       .then(checkpointStart)
-      .then(checkpointFillWal)
-      .then(checkpointBackfillDb)
-      .then(checkpointTruncateLog)
-      .expect(recoverySafe)
-
-  run concurrentCommitDuringCheckpointTest =
-    init
-      .then(commit)
-      .then(checkpointStart)
-      .then(commit) // interleaved during the unlocked prepare, above the snapshot
-      .then(commit) // another, still in the prepare window
       .then(checkpointFillWal)
       .then(checkpointBackfillDb)
       .then(checkpointTruncateLog)
