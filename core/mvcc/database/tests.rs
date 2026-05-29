@@ -14024,12 +14024,23 @@ fn mbt_loss_probs(prob_seeds: usize) -> impl Iterator<Item = f64> {
     std::iter::once(1.0f64).chain(std::iter::repeat(0.5f64).take(prob_seeds))
 }
 
-/// Visible row ids, sorted (the observable form of the spec's `committed` set).
-fn mbt_visible_ids(conn: &Arc<crate::Connection>) -> Vec<i64> {
-    get_rows(conn, "SELECT id FROM t ORDER BY id")
+/// Visible rows as (id, value) pairs, sorted by id — the observable contents.
+/// Asserting the value (not just the id) catches a recovery that places the wrong
+/// payload at a rowid (e.g. a misapplied frame) or an index pointing at the wrong
+/// row, which a presence-only `SELECT id` check would miss.
+fn mbt_visible_rows(conn: &Arc<crate::Connection>) -> Vec<(i64, String)> {
+    get_rows(conn, "SELECT id, v FROM t ORDER BY id")
         .iter()
-        .map(|r| r[0].as_int().unwrap())
+        .map(|r| (r[0].as_int().unwrap(), r[1].to_string()))
         .collect()
+}
+
+/// Expected (id, value) contents for a committed id set: each row's value is the
+/// deterministic `v{id}` the adapter inserts.
+fn mbt_expected_rows(ids: &[i64]) -> Vec<(i64, String)> {
+    let mut rows: Vec<(i64, String)> = ids.iter().map(|&id| (id, format!("v{id}"))).collect();
+    rows.sort();
+    rows
 }
 
 /// `count(*)` matches the row scan (no duplication) and `integrity_check` is ok
@@ -14265,10 +14276,8 @@ fn mbt_crash_test_commit(
     agg: &mut MbtAgg,
 ) {
     use rand::SeedableRng;
-    let mut b = before.to_vec();
-    b.sort();
-    let mut a = after.to_vec();
-    a.sort();
+    let b = mbt_expected_rows(before);
+    let a = mbt_expected_rows(after);
     for fault_n in 1..=64i64 {
         let mut faulted_any = false;
         for loss_p in mbt_loss_probs(prob_seeds) {
@@ -14296,7 +14305,7 @@ fn mbt_crash_test_commit(
             let conn2 = db2
                 .connect()
                 .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect: {e:?}"));
-            let visible = mbt_visible_ids(&conn2);
+            let visible = mbt_visible_rows(&conn2);
             assert!(
                 visible == b || visible == a,
                 "[{ctx}] commit not atomic on recovery: visible={visible:?}, expected {b:?} or {a:?}"
@@ -14327,8 +14336,7 @@ fn mbt_crash_test_checkpoint(
     agg: &mut MbtAgg,
 ) {
     use rand::SeedableRng;
-    let mut expected = snapshot.to_vec();
-    expected.sort();
+    let expected = mbt_expected_rows(snapshot);
     for fault_n in 1..=256i64 {
         let mut faulted_any = false;
         for loss_p in mbt_loss_probs(prob_seeds) {
@@ -14356,7 +14364,7 @@ fn mbt_crash_test_checkpoint(
             let conn2 = db2
                 .connect()
                 .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect: {e:?}"));
-            let visible = mbt_visible_ids(&conn2);
+            let visible = mbt_visible_rows(&conn2);
             assert_eq!(
                 visible, expected,
                 "[{ctx}] checkpoint crash lost/duplicated committed data"
@@ -14405,9 +14413,6 @@ fn mbt_crash_test_checkpoint_concurrent(
         .map(|(&p, g)| (p, g))
         .collect();
 
-    let mut base = before.to_vec();
-    base.sort();
-
     for fault_n in 1..=256i64 {
         let mut faulted_any = false;
         for loss_p in mbt_loss_probs(prob_seeds) {
@@ -14442,18 +14447,17 @@ fn mbt_crash_test_checkpoint_concurrent(
             let conn2 = db2
                 .connect()
                 .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect: {e:?}"));
-            let visible = mbt_visible_ids(&conn2);
+            let visible = mbt_visible_rows(&conn2);
             // The base (committed before this checkpoint) and every interleaved
             // commit that returned success MUST recover; the commit crashed
             // in-flight (if any) is all-or-nothing.
-            let mut must = base.clone();
-            must.extend(succeeded.iter().copied());
-            must.sort();
+            let mut must_ids = before.to_vec();
+            must_ids.extend(succeeded.iter().copied());
+            let must = mbt_expected_rows(&must_ids);
             let with_victim = in_flight.map(|v| {
-                let mut m = must.clone();
-                m.push(v);
-                m.sort();
-                m
+                let mut ids = must_ids.clone();
+                ids.push(v);
+                mbt_expected_rows(&ids)
             });
             let ok = visible == must || with_victim.as_ref().is_some_and(|m| *m == visible);
             assert!(
@@ -14487,8 +14491,7 @@ fn mbt_crash_test_recovery(
     agg: &mut MbtAgg,
 ) {
     use rand::SeedableRng;
-    let mut expected = committed.to_vec();
-    expected.sort();
+    let expected = mbt_expected_rows(committed);
     for fault_n in 1..=256i64 {
         let mut faulted_any = false;
         for loss_p in mbt_loss_probs(prob_seeds) {
@@ -14513,7 +14516,7 @@ fn mbt_crash_test_recovery(
             let conn2 = db2
                 .connect()
                 .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect: {e:?}"));
-            let visible = mbt_visible_ids(&conn2);
+            let visible = mbt_visible_rows(&conn2);
             assert_eq!(
                 visible, expected,
                 "[{ctx}] recovery did not converge to the committed set"
@@ -14648,13 +14651,10 @@ fn test_concurrent_commit_during_checkpoint_survives_reopen() {
     drop(db);
     let db2 = Database::open_file(crash_io.clone(), path).unwrap();
     let conn2 = db2.connect().unwrap();
-    let ids: Vec<i64> = get_rows(&conn2, "SELECT id FROM t ORDER BY id")
-        .iter()
-        .map(|r| r[0].as_int().unwrap())
-        .collect();
+    let visible = mbt_visible_rows(&conn2);
     assert_eq!(
-        ids,
-        vec![1, 2, 3, 4, 5, 6, 7, 8],
+        visible,
+        mbt_expected_rows(&[1, 2, 3, 4, 5, 6, 7, 8]),
         "concurrent commit (8) lost by the checkpoint's log truncation"
     );
 }
