@@ -45,21 +45,30 @@
 // Flip `backfillBeforeTruncate` to false and re-run to see the data-loss trace.
 
 module checkpoint {
-  type Tx = int
+  // A committed operation on a key, tagged by its commit timestamp `ts`.
+  // `del = true` is a tombstone (DELETE); otherwise it writes `val`. Modeling
+  // per-key writes/updates/deletes (not just additions of distinct rows) is what
+  // exercises the engine's multi-version checkpoint logic — wrong-version
+  // materialization, lost/resurrected deletes, tombstone-vs-boundary.
+  type Op = { ts: int, key: int, value: int, del: bool }
 
-  // --- durable on-disk state (what a crash leaves behind) ---
-  var committed: Set[Tx]
-  var db: Set[Tx]
-  var wal: Set[Tx]
-  var logFrames: Set[Tx]
-  var boundary: Tx
-  var nextTs: Tx
+  // The keys txns operate on. A small set lets a key be written, updated, and
+  // deleted within a trace.
+  pure val dbKeys = Set(1, 2, 3)
+
+  // --- durable on-disk state (sets of committed ops a crash leaves behind) ---
+  var committed: Set[Op]
+  var db: Set[Op]
+  var wal: Set[Op]
+  var logFrames: Set[Op]
+  var boundary: int
+  var nextTs: int
 
   // --- in-progress checkpoint ---
   // ckptPhase: "idle" | "started" | "walFilled" | "dbBackfilled"
   var ckptPhase: str
-  var ckptSnapshot: Set[Tx] // log frames THIS checkpoint will backfill + truncate
-  var ckptBoundary: Tx      // boundary THIS checkpoint will publish
+  var ckptSnapshot: Set[Op] // log ops THIS checkpoint will backfill + truncate
+  var ckptBoundary: int     // boundary THIS checkpoint will publish
   // The mode of the in-flight checkpoint: "passive" | "full" | "restart" |
   // "truncate" ("" when idle). Only "passive" is non-blocking; the others block
   // writers for the whole checkpoint, so a commit can interleave a "passive"
@@ -71,10 +80,25 @@ module checkpoint {
 
   pure val backfillBeforeTruncate = true
 
-  // Recovery reconstructs the union of all durable artifacts. Sets dedup, so this
-  // captures "no loss" and "no duplication" together.
-  pure def recovered(d: Set[Tx], w: Set[Tx], l: Set[Tx]): Set[Tx] =
-    d.union(w).union(l)
+  // Resolve a set of ops to the live (key, value) contents: for each key, the op
+  // with the highest ts wins (ts is unique per commit); a tombstone => the key is
+  // absent. This is "latest version per key", the contents recovery must rebuild.
+  pure def resolve(ops: Set[Op]): Set[(int, int)] =
+    dbKeys.fold(Set(), (acc, k) => {
+      val ko = ops.filter(o => o.key == k)
+      if (ko.size() == 0) acc
+      else {
+        val maxTs = ko.fold(0, (m, o) => if (o.ts > m) o.ts else m)
+        // exactly one op has maxTs; fold the singleton to apply it
+        ko.filter(o => o.ts == maxTs)
+          .fold(acc, (a, o) => if (o.del) a else a.union(Set((k, o.value))))
+      }
+    })
+
+  // Recovery reconstructs the live contents from the union of all durable
+  // artifacts (latest version per key wins across them).
+  pure def recovered(d: Set[Op], w: Set[Op], l: Set[Op]): Set[(int, int)] =
+    resolve(d.union(w).union(l))
 
   action init = all {
     committed' = Set(),
@@ -89,15 +113,20 @@ module checkpoint {
     ckptMode' = "",
   }
 
-  // A new transaction commits: its record is appended to the (fsynced) logical
-  // log and reported committed. Allowed while NO checkpoint runs ("idle") and
-  // during a PASSIVE checkpoint's unlocked prepare phase ("started") — the
-  // off-lock window where the engine still accepts writers. Full/Restart/Truncate
-  // block writers for the whole checkpoint, so no commit interleaves them.
-  action commit = all {
+  // A transaction commits a write or a delete on a (nondeterministically chosen)
+  // key at ts = nextTs: the op is appended to the (fsynced) logical log and
+  // reported committed. Allowed while NO checkpoint runs ("idle") and during a
+  // PASSIVE checkpoint's unlocked prepare phase ("started") — the off-lock window
+  // where the engine still accepts writers. Full/Restart/Truncate block writers
+  // for the whole checkpoint, so no commit interleaves them.
+  action commit = {
+    nondet k = dbKeys.oneOf()
+    nondet isDelete = Set(false, true).oneOf()
+    val op = { ts: nextTs, key: k, value: nextTs, del: isDelete }
+    all {
     ckptPhase == "idle" or (ckptPhase == "started" and ckptMode == "passive"),
-    committed' = committed.union(Set(nextTs)),
-    logFrames' = logFrames.union(Set(nextTs)),
+    committed' = committed.union(Set(op)),
+    logFrames' = logFrames.union(Set(op)),
     nextTs' = nextTs + 1,
     db' = db,
     wal' = wal,
@@ -106,6 +135,7 @@ module checkpoint {
     ckptSnapshot' = ckptSnapshot,
     ckptBoundary' = ckptBoundary,
     ckptMode' = ckptMode,
+    }
   }
 
   // Begin a checkpoint in one of the four modes (chosen nondeterministically):
@@ -188,9 +218,11 @@ module checkpoint {
 
   // === THE CONTRACT ===
   // Checked at every reachable state = "a crash at this exact point recovers
-  // correctly": recovery reconstructs exactly the committed set.
+  // correctly": recovery reconstructs exactly the committed live contents
+  // (latest value per key, deletes honored) — no lost write, stale version, or
+  // resurrected delete.
   val recoverySafe =
-    recovered(db, wal, logFrames) == committed
+    recovered(db, wal, logFrames) == resolve(committed)
 
   // Example smoke trace (`quint test`): a checkpoint (mode chosen
   // nondeterministically) recovers safely. The richer coverage — every mode,

@@ -27,8 +27,18 @@ SEEDS = list(range(1, 17))
 MAX_STEPS = 18
 
 
-def ints_of(set_val):
-    return sorted(int(x["#bigint"]) for x in set_val["#set"])
+def resolve(committed_set):
+    """Resolve a Set[Op] (the spec's `committed`) to the live (key, value)
+    contents: latest ts per key wins; a tombstone (`del`) drops the key."""
+    by_key = {}
+    for op in committed_set["#set"]:
+        k = int(op["key"]["#bigint"])
+        ts = int(op["ts"]["#bigint"])
+        v = int(op["value"]["#bigint"])
+        deleted = bool(op["del"])
+        if k not in by_key or ts > by_key[k][0]:
+            by_key[k] = (ts, v, deleted)
+    return sorted((k, v) for k, (_ts, v, deleted) in by_key.items() if not deleted)
 
 
 def gen_trace(seed: int):
@@ -49,8 +59,8 @@ def gen_trace(seed: int):
         # the right CheckpointMode (passive/full/restart/truncate).
         if action == "checkpointStart":
             action = f"checkpointStart:{st['ckptMode']}"
-        committed = ints_of(st["committed"])
-        lines.append(" ".join([action] + [str(i) for i in committed]))
+        contents = resolve(st["committed"])
+        lines.append(" ".join([action] + [f"{k}:{v}" for k, v in contents]))
     return lines
 
 

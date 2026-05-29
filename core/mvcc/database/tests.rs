@@ -13872,14 +13872,15 @@ fn test_global_header_regression_would_lose_committed_user_version() {
 // set, no duplication, integrity ok — the observable form of `recoverySafe`.
 // ===========================================================================
 
-/// One step of a replayed Quint trace: the action and the committed-id set the
-/// spec expects after it.
+/// One step of a replayed Quint trace: the action token and the committed live
+/// contents (sorted (key, value) pairs) the spec expects after the step.
 struct MbtStep {
     action: String,
-    committed: Vec<i64>,
+    contents: Vec<(i64, i64)>,
 }
 
-/// Parse `mbt_traces.mbt` into a list of traces (each a list of steps).
+/// Parse `mbt_traces.mbt`. Each non-marker line is `<action> <key>:<value>...` —
+/// the committed contents (a key->value map) after the step.
 fn parse_mbt_traces(text: &str) -> Vec<Vec<MbtStep>> {
     let mut traces: Vec<Vec<MbtStep>> = Vec::new();
     for line in text.lines() {
@@ -13892,39 +13893,98 @@ fn parse_mbt_traces(text: &str) -> Vec<Vec<MbtStep>> {
             continue;
         }
         let mut toks = line.split_whitespace();
-        let action = toks
-            .next()
-            .expect("trace line missing action")
-            .to_string();
-        let committed = toks
-            .map(|t| t.parse::<i64>().expect("bad committed id"))
+        let action = toks.next().expect("trace line missing action").to_string();
+        let mut contents: Vec<(i64, i64)> = toks
+            .map(|t| {
+                let (k, v) = t.split_once(':').expect("contents token must be key:value");
+                (
+                    k.parse::<i64>().expect("bad key"),
+                    v.parse::<i64>().expect("bad value"),
+                )
+            })
             .collect();
+        contents.sort();
         traces
             .last_mut()
             .expect("trace step before any TRACE marker")
-            .push(MbtStep { action, committed });
+            .push(MbtStep { action, contents });
     }
     traces
 }
 
+/// A committed operation, derived from the change in contents between two steps.
+#[derive(Clone, Copy, Debug)]
+enum MbtOp {
+    /// Write (insert or update) `key` to `value`.
+    Write { key: i64, value: i64 },
+    /// Delete `key`.
+    Delete { key: i64 },
+}
+
+/// Derive the op a commit performed from before/after contents. `None` for a
+/// no-op (a delete of an absent key leaves contents unchanged). A write always
+/// changes the value (it is the new, monotonic ts); a delete of a present key
+/// removes it. Exactly one key changes per commit.
+fn mbt_diff_op(before: &[(i64, i64)], after: &[(i64, i64)]) -> Option<MbtOp> {
+    let b: std::collections::BTreeMap<i64, i64> = before.iter().copied().collect();
+    let a: std::collections::BTreeMap<i64, i64> = after.iter().copied().collect();
+    for (&k, &v) in &a {
+        if b.get(&k) != Some(&v) {
+            return Some(MbtOp::Write { key: k, value: v });
+        }
+    }
+    for &k in b.keys() {
+        if !a.contains_key(&k) {
+            return Some(MbtOp::Delete { key: k });
+        }
+    }
+    None
+}
+
+/// Apply `op` to the engine via `conn`. Returns whether it succeeded (false => it
+/// faulted mid-flight). A write is an upsert; a delete of an absent key is a
+/// harmless no-op at the engine level.
+fn mbt_apply_op(conn: &Arc<crate::Connection>, op: MbtOp) -> bool {
+    match op {
+        MbtOp::Write { key, value } => conn
+            .execute(&format!("INSERT OR REPLACE INTO t VALUES ({key}, 'v{value}')"))
+            .is_ok(),
+        MbtOp::Delete { key } => conn
+            .execute(&format!("DELETE FROM t WHERE id = {key}"))
+            .is_ok(),
+    }
+}
+
+/// Apply `op` to an in-memory contents map (for computing expected results).
+fn mbt_apply_op_to_contents(contents: &[(i64, i64)], op: MbtOp) -> Vec<(i64, i64)> {
+    let mut m: std::collections::BTreeMap<i64, i64> = contents.iter().copied().collect();
+    match op {
+        MbtOp::Write { key, value } => {
+            m.insert(key, value);
+        }
+        MbtOp::Delete { key } => {
+            m.remove(&key);
+        }
+    }
+    m.into_iter().collect()
+}
+
 /// A trace grouped into replayable episodes.
 enum MbtEpisode {
-    /// A standalone commit (no checkpoint in flight): the new id, and the
-    /// committed set before/after it.
+    /// A standalone commit (no checkpoint in flight): the op + contents
+    /// before/after it.
     Commit {
-        id: i64,
-        before: Vec<i64>,
-        after: Vec<i64>,
+        op: MbtOp,
+        before: Vec<(i64, i64)>,
+        after: Vec<(i64, i64)>,
     },
-    /// A checkpoint plus the commit ids that interleaved its unlocked prepare
-    /// phase. `before` is the committed set at checkpoint start (its snapshot);
-    /// `after` additionally includes the interleaved commits. `mode` is the
-    /// checkpoint mode the trace chose (passive/full/restart/truncate); only
-    /// passive permits interleaved commits (the model gates the others).
+    /// A checkpoint plus the ops that interleaved its unlocked prepare phase, and
+    /// the contents before (the snapshot) / after. `mode` is the checkpoint mode;
+    /// only passive permits interleaved commits (the model gates the others).
     Checkpoint {
-        interleaved: Vec<i64>,
-        before: Vec<i64>,
-        after: Vec<i64>,
+        interleaved: Vec<MbtOp>,
+        before: Vec<(i64, i64)>,
+        after: Vec<(i64, i64)>,
         mode: String,
     },
 }
@@ -13944,34 +14004,33 @@ fn mbt_checkpoint_mode(mode: &str) -> CheckpointMode {
     }
 }
 
-/// Group a raw trace into episodes (see `MbtEpisode`). Commits seen between a
-/// `checkpointStart` and its `checkpointTruncateLog` are the interleaved set.
+/// Group a raw trace into episodes. A commit's op is derived from the contents
+/// change; a no-op commit (delete of an absent key) is dropped. Commits between a
+/// `checkpointStart` and its `checkpointTruncateLog` are the interleaved ops.
 fn mbt_episodes(steps: &[MbtStep]) -> Vec<MbtEpisode> {
     let mut eps = Vec::new();
-    let mut prev: Vec<i64> = Vec::new();
+    let mut prev: Vec<(i64, i64)> = Vec::new();
     let mut in_ckpt = false;
-    let mut snapshot_before: Vec<i64> = Vec::new();
-    let mut interleaved: Vec<i64> = Vec::new();
+    let mut snapshot_before: Vec<(i64, i64)> = Vec::new();
+    let mut interleaved: Vec<MbtOp> = Vec::new();
     let mut ckpt_mode = String::new();
     for step in steps {
         let action = step.action.as_str();
         match action {
             "init" => {}
             "commit" => {
-                let id = *step
-                    .committed
-                    .iter()
-                    .find(|x| !prev.contains(x))
-                    .expect("commit step must add exactly one id");
-                if in_ckpt {
-                    interleaved.push(id);
-                } else {
-                    eps.push(MbtEpisode::Commit {
-                        id,
-                        before: prev.clone(),
-                        after: step.committed.clone(),
-                    });
+                if let Some(op) = mbt_diff_op(&prev, &step.contents) {
+                    if in_ckpt {
+                        interleaved.push(op);
+                    } else {
+                        eps.push(MbtEpisode::Commit {
+                            op,
+                            before: prev.clone(),
+                            after: step.contents.clone(),
+                        });
+                    }
                 }
+                // else: no-op commit (delete of an absent key) — nothing to replay.
             }
             a if a.starts_with("checkpointStart") => {
                 in_ckpt = true;
@@ -13988,13 +14047,13 @@ fn mbt_episodes(steps: &[MbtStep]) -> Vec<MbtEpisode> {
                 eps.push(MbtEpisode::Checkpoint {
                     interleaved: std::mem::take(&mut interleaved),
                     before: snapshot_before.clone(),
-                    after: step.committed.clone(),
+                    after: step.contents.clone(),
                     mode: std::mem::take(&mut ckpt_mode),
                 });
             }
             other => panic!("unknown trace action {other}"),
         }
-        prev = step.committed.clone();
+        prev = step.contents.clone();
     }
     eps
 }
@@ -14035,10 +14094,14 @@ fn mbt_visible_rows(conn: &Arc<crate::Connection>) -> Vec<(i64, String)> {
         .collect()
 }
 
-/// Expected (id, value) contents for a committed id set: each row's value is the
-/// deterministic `v{id}` the adapter inserts.
-fn mbt_expected_rows(ids: &[i64]) -> Vec<(i64, String)> {
-    let mut rows: Vec<(i64, String)> = ids.iter().map(|&id| (id, format!("v{id}"))).collect();
+/// Expected (id, value) rows for committed contents (a key->value map): each live
+/// key K with value V is the row `(K, "vV")`. The value encodes the version (the
+/// write's ts), so a stale-version recovery is caught.
+fn mbt_expected_rows(contents: &[(i64, i64)]) -> Vec<(i64, String)> {
+    let mut rows: Vec<(i64, String)> = contents
+        .iter()
+        .map(|&(k, v)| (k, format!("v{v}")))
+        .collect();
     rows.sort();
     rows
 }
@@ -14084,17 +14147,15 @@ fn mbt_build_prefix(
         conn.execute("CREATE INDEX idx_v ON t(v)").unwrap();
         for ep in eps.iter().take(upto) {
             match ep {
-                MbtEpisode::Commit { id, .. } => {
-                    conn.execute(&format!("INSERT INTO t VALUES ({id}, 'v{id}')"))
-                        .unwrap();
+                MbtEpisode::Commit { op, .. } => {
+                    assert!(mbt_apply_op(&conn, *op), "[mbt prefix] op failed: {op:?}");
                 }
                 MbtEpisode::Checkpoint {
                     interleaved, mode, ..
                 } => {
                     conn.checkpoint(mbt_checkpoint_mode(mode)).unwrap();
-                    for id in interleaved {
-                        conn.execute(&format!("INSERT INTO t VALUES ({id}, 'v{id}')"))
-                            .unwrap();
+                    for &op in interleaved {
+                        assert!(mbt_apply_op(&conn, op), "[mbt prefix] interleaved op failed: {op:?}");
                     }
                 }
             }
@@ -14129,10 +14190,10 @@ const MBT_UNLOCKED_POINTS: [CheckpointYieldPoint; 7] = [
 fn run_checkpoint_with_interleaving(
     db: &Arc<Database>,
     ckpt_conn: &Arc<crate::Connection>,
-    schedule: &[(CheckpointYieldPoint, Vec<i64>)],
+    schedule: &[(CheckpointYieldPoint, Vec<MbtOp>)],
     fault: Option<(&Arc<super::crash_io::CrashIO>, i64)>,
     ctx: &str,
-) -> (Vec<i64>, Option<i64>, bool) {
+) -> (Vec<MbtOp>, Option<MbtOp>, bool) {
     let mvstore = db.get_mv_store().clone().unwrap();
     let pager = ckpt_conn.pager.load().clone();
     let mut sm = CheckpointStateMachine::new(
@@ -14152,12 +14213,12 @@ fn run_checkpoint_with_interleaving(
         cio.arm_fault_at_io(n);
     }
 
-    let mut succeeded: Vec<i64> = Vec::new();
-    let mut in_flight: Option<i64> = None;
+    let mut succeeded: Vec<MbtOp> = Vec::new();
+    let mut in_flight: Option<MbtOp> = None;
     let mut aborted = false;
 
-    // Walk the schedule: freeze at each point, interleave its commits, release.
-    'schedule: for (point, ids) in schedule {
+    // Walk the schedule: freeze at each point, interleave its ops, release.
+    'schedule: for (point, ops) in schedule {
         let injector = FixedYieldInjector::new([point.point()]);
         ckpt_conn.set_yield_injector(Some(injector.clone()));
         for _ in 0..200_000 {
@@ -14172,14 +14233,11 @@ fn run_checkpoint_with_interleaving(
                         let conn2 = db
                             .connect()
                             .unwrap_or_else(|e| panic!("[{ctx}] 2nd connect: {e:?}"));
-                        for &id in ids {
-                            if conn2
-                                .execute(&format!("INSERT INTO t VALUES ({id}, 'v{id}')"))
-                                .is_ok()
-                            {
-                                succeeded.push(id);
+                        for &op in ops {
+                            if mbt_apply_op(&conn2, op) {
+                                succeeded.push(op);
                             } else {
-                                in_flight = Some(id);
+                                in_flight = Some(op);
                                 aborted = true;
                                 break;
                             }
@@ -14242,7 +14300,7 @@ fn run_checkpoint_with_interleaving(
 fn mbt_run_checkpoint_episode(
     db: &Arc<Database>,
     ckpt_conn: &Arc<crate::Connection>,
-    interleaved: &[i64],
+    interleaved: &[MbtOp],
     fault: Option<(&Arc<super::crash_io::CrashIO>, i64)>,
     ctx: &str,
 ) -> bool {
@@ -14268,9 +14326,9 @@ fn mbt_crash_test_commit(
     trace_idx: usize,
     eps: &[MbtEpisode],
     ep_i: usize,
-    new_id: i64,
-    before: &[i64],
-    after: &[i64],
+    op: MbtOp,
+    before: &[(i64, i64)],
+    after: &[(i64, i64)],
     prob_seeds: usize,
     case_seed: &mut u64,
     agg: &mut MbtAgg,
@@ -14284,7 +14342,7 @@ fn mbt_crash_test_commit(
             let ci = *case_seed;
             *case_seed += 1;
             let ctx = format!(
-                "trace {trace_idx} ep {ep_i} commit id={new_id} fault_n={fault_n} loss_p={loss_p} case={ci}"
+                "trace {trace_idx} ep {ep_i} commit {op:?} fault_n={fault_n} loss_p={loss_p} case={ci}"
             );
             let path = format!("/mbt_commit_{ci}.db");
             let crash_io = Arc::new(super::crash_io::CrashIO::new());
@@ -14293,9 +14351,9 @@ fn mbt_crash_test_commit(
                 .connect()
                 .unwrap_or_else(|e| panic!("[{ctx}] connect: {e:?}"));
             crash_io.arm_fault_at_io(fault_n);
-            let res = conn.execute(&format!("INSERT INTO t VALUES ({new_id}, 'v{new_id}')"));
+            let ok = mbt_apply_op(&conn, op);
             crash_io.disarm_fault();
-            faulted_any |= res.is_err();
+            faulted_any |= !ok;
             let mut rng = rand::rngs::StdRng::seed_from_u64(ci);
             agg.add(loss_p, crash_io.crash(loss_p, &mut rng));
             drop(conn);
@@ -14329,7 +14387,7 @@ fn mbt_crash_test_checkpoint(
     trace_idx: usize,
     eps: &[MbtEpisode],
     ep_i: usize,
-    snapshot: &[i64],
+    snapshot: &[(i64, i64)],
     mode: &str,
     prob_seeds: usize,
     case_seed: &mut u64,
@@ -14390,23 +14448,23 @@ fn mbt_crash_test_checkpoint_concurrent(
     trace_idx: usize,
     eps: &[MbtEpisode],
     ep_i: usize,
-    interleaved: &[i64],
-    before: &[i64],
+    interleaved: &[MbtOp],
+    before: &[(i64, i64)],
     prob_seeds: usize,
     case_seed: &mut u64,
     agg: &mut MbtAgg,
 ) {
     use rand::SeedableRng;
-    // Distribute the trace's interleaved commits across the unlocked yield points
+    // Distribute the trace's interleaved ops across the unlocked yield points
     // (one per point; any beyond the 7th land at the last unlocked point). The
-    // trace supplies HOW MANY commits interleave; spreading them across yield
-    // points + crashing every IO is the adapter's execution sweep.
+    // trace supplies WHICH ops interleave; spreading them across yield points +
+    // crashing every IO is the adapter's execution sweep.
     let pts = MBT_UNLOCKED_POINTS;
-    let mut groups: Vec<Vec<i64>> = vec![Vec::new(); pts.len()];
-    for (i, &id) in interleaved.iter().enumerate() {
-        groups[i.min(pts.len() - 1)].push(id);
+    let mut groups: Vec<Vec<MbtOp>> = vec![Vec::new(); pts.len()];
+    for (i, &op) in interleaved.iter().enumerate() {
+        groups[i.min(pts.len() - 1)].push(op);
     }
-    let schedule: Vec<(CheckpointYieldPoint, Vec<i64>)> = pts
+    let schedule: Vec<(CheckpointYieldPoint, Vec<MbtOp>)> = pts
         .iter()
         .zip(groups)
         .filter(|(_, g)| !g.is_empty())
@@ -14448,17 +14506,17 @@ fn mbt_crash_test_checkpoint_concurrent(
                 .connect()
                 .unwrap_or_else(|e| panic!("[{ctx}] recovery/connect: {e:?}"));
             let visible = mbt_visible_rows(&conn2);
-            // The base (committed before this checkpoint) and every interleaved
-            // commit that returned success MUST recover; the commit crashed
-            // in-flight (if any) is all-or-nothing.
-            let mut must_ids = before.to_vec();
-            must_ids.extend(succeeded.iter().copied());
-            let must = mbt_expected_rows(&must_ids);
-            let with_victim = in_flight.map(|v| {
-                let mut ids = must_ids.clone();
-                ids.push(v);
-                mbt_expected_rows(&ids)
-            });
+            // The snapshot (committed before this checkpoint) plus every
+            // interleaved op that returned success MUST recover; the op crashed
+            // in-flight (if any) is all-or-nothing. Apply ops in order to the
+            // before-contents to get the expected contents.
+            let mut must_contents = before.to_vec();
+            for &op in &succeeded {
+                must_contents = mbt_apply_op_to_contents(&must_contents, op);
+            }
+            let must = mbt_expected_rows(&must_contents);
+            let with_victim =
+                in_flight.map(|op| mbt_expected_rows(&mbt_apply_op_to_contents(&must_contents, op)));
             let ok = visible == must || with_victim.as_ref().is_some_and(|m| *m == visible);
             assert!(
                 ok,
@@ -14485,7 +14543,7 @@ fn mbt_crash_test_checkpoint_concurrent(
 fn mbt_crash_test_recovery(
     trace_idx: usize,
     eps: &[MbtEpisode],
-    committed: &[i64],
+    committed: &[(i64, i64)],
     prob_seeds: usize,
     case_seed: &mut u64,
     agg: &mut MbtAgg,
@@ -14551,9 +14609,9 @@ fn test_mbt_checkpoint_traces_match_spec() {
         let eps = mbt_episodes(trace);
         for (ei, ep) in eps.iter().enumerate() {
             match ep {
-                MbtEpisode::Commit { id, before, after } => {
+                MbtEpisode::Commit { op, before, after } => {
                     mbt_crash_test_commit(
-                        ti, &eps, ei, *id, before, after, PROB_SEEDS, &mut case_seed, &mut agg,
+                        ti, &eps, ei, *op, before, after, PROB_SEEDS, &mut case_seed, &mut agg,
                     );
                 }
                 MbtEpisode::Checkpoint {
@@ -14645,16 +14703,23 @@ fn test_concurrent_commit_during_checkpoint_survives_reopen() {
         }
         // Drive a checkpoint, freeze it off-lock, commit id 8 on a 2nd connection
         // during that window, then run the checkpoint to completion (no fault).
-        let faulted = mbt_run_checkpoint_episode(&db, &conn, &[8], None, "concurrent-commit");
+        let faulted = mbt_run_checkpoint_episode(
+            &db,
+            &conn,
+            &[MbtOp::Write { key: 8, value: 8 }],
+            None,
+            "concurrent-commit",
+        );
         assert!(!faulted, "no fault was armed, yet the episode reported a fault");
     }
     drop(db);
     let db2 = Database::open_file(crash_io.clone(), path).unwrap();
     let conn2 = db2.connect().unwrap();
     let visible = mbt_visible_rows(&conn2);
+    let expected =
+        mbt_expected_rows(&[(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8)]);
     assert_eq!(
-        visible,
-        mbt_expected_rows(&[1, 2, 3, 4, 5, 6, 7, 8]),
+        visible, expected,
         "concurrent commit (8) lost by the checkpoint's log truncation"
     );
 }

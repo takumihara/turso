@@ -3,321 +3,321 @@
 # (committed set after the step). Replayed by the Rust MBT adapter.
 TRACE
 init
-commit 1
-checkpointStart:restart 1
-checkpointFillWal 1
-checkpointBackfillDb 1
-checkpointTruncateLog 1
-commit 1 2
-commit 1 2 3
-checkpointStart:truncate 1 2 3
-checkpointFillWal 1 2 3
-checkpointBackfillDb 1 2 3
-checkpointTruncateLog 1 2 3
-commit 1 2 3 4
-commit 1 2 3 4 5
-checkpointStart:full 1 2 3 4 5
-checkpointFillWal 1 2 3 4 5
-checkpointBackfillDb 1 2 3 4 5
-checkpointTruncateLog 1 2 3 4 5
-commit 1 2 3 4 5 6
+commit
+checkpointStart:full
+checkpointFillWal
+checkpointBackfillDb
+checkpointTruncateLog
+commit 1:2
+checkpointStart:restart 1:2
+checkpointFillWal 1:2
+checkpointBackfillDb 1:2
+checkpointTruncateLog 1:2
+commit 1:2
+commit 1:2
+checkpointStart:full 1:2
+checkpointFillWal 1:2
+checkpointBackfillDb 1:2
+checkpointTruncateLog 1:2
+commit 1:5
+commit 1:5
 TRACE
 init
-commit 1
-commit 1 2
-checkpointStart:passive 1 2
-commit 1 2 3
-commit 1 2 3 4
-checkpointFillWal 1 2 3 4
-checkpointBackfillDb 1 2 3 4
-checkpointTruncateLog 1 2 3 4
-commit 1 2 3 4 5
-commit 1 2 3 4 5 6
-checkpointStart:truncate 1 2 3 4 5 6
-checkpointFillWal 1 2 3 4 5 6
-checkpointBackfillDb 1 2 3 4 5 6
-checkpointTruncateLog 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
-commit 1 2 3 4 5 6 7 8
-checkpointStart:full 1 2 3 4 5 6 7 8
-checkpointFillWal 1 2 3 4 5 6 7 8
+commit
+checkpointStart:restart
+checkpointFillWal
+checkpointBackfillDb
+checkpointTruncateLog
+commit 2:2
+commit
+checkpointStart:passive
+checkpointFillWal
+checkpointBackfillDb
+checkpointTruncateLog
+commit
+commit
+commit
+commit 3:7
+checkpointStart:full 3:7
+checkpointFillWal 3:7
+checkpointBackfillDb 3:7
 TRACE
 init
-commit 1
-commit 1 2
-checkpointStart:passive 1 2
-commit 1 2 3
-commit 1 2 3 4
-checkpointFillWal 1 2 3 4
-checkpointBackfillDb 1 2 3 4
-checkpointTruncateLog 1 2 3 4
-commit 1 2 3 4 5
-commit 1 2 3 4 5 6
-checkpointStart:truncate 1 2 3 4 5 6
-checkpointFillWal 1 2 3 4 5 6
-checkpointBackfillDb 1 2 3 4 5 6
-checkpointTruncateLog 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
-commit 1 2 3 4 5 6 7 8
-checkpointStart:full 1 2 3 4 5 6 7 8
-checkpointFillWal 1 2 3 4 5 6 7 8
+commit
+checkpointStart:restart
+checkpointFillWal
+checkpointBackfillDb
+checkpointTruncateLog
+commit 2:2
+commit
+checkpointStart:passive
+checkpointFillWal
+checkpointBackfillDb
+checkpointTruncateLog
+commit
+commit
+commit
+commit 3:7
+checkpointStart:full 3:7
+checkpointFillWal 3:7
+checkpointBackfillDb 3:7
 TRACE
 init
-commit 1
-checkpointStart:full 1
-checkpointFillWal 1
-checkpointBackfillDb 1
-checkpointTruncateLog 1
-commit 1 2
-checkpointStart:truncate 1 2
-checkpointFillWal 1 2
-checkpointBackfillDb 1 2
-checkpointTruncateLog 1 2
-commit 1 2 3
-checkpointStart:truncate 1 2 3
-checkpointFillWal 1 2 3
-checkpointBackfillDb 1 2 3
-checkpointTruncateLog 1 2 3
-commit 1 2 3 4
-checkpointStart:full 1 2 3 4
-checkpointFillWal 1 2 3 4
+commit
+commit 2:2
+checkpointStart:full 2:2
+checkpointFillWal 2:2
+checkpointBackfillDb 2:2
+checkpointTruncateLog 2:2
+commit 2:2 3:3
+checkpointStart:full 2:2 3:3
+checkpointFillWal 2:2 3:3
+checkpointBackfillDb 2:2 3:3
+checkpointTruncateLog 2:2 3:3
+commit 3:3
+commit 3:3
+commit 3:3
+commit 3:7
+checkpointStart:full 3:7
+checkpointFillWal 3:7
+checkpointBackfillDb 3:7
 TRACE
 init
-commit 1
-checkpointStart:restart 1
-checkpointFillWal 1
-checkpointBackfillDb 1
-checkpointTruncateLog 1
-commit 1 2
-checkpointStart:truncate 1 2
-checkpointFillWal 1 2
-checkpointBackfillDb 1 2
-checkpointTruncateLog 1 2
-commit 1 2 3
-commit 1 2 3 4
-checkpointStart:full 1 2 3 4
-checkpointFillWal 1 2 3 4
-checkpointBackfillDb 1 2 3 4
-checkpointTruncateLog 1 2 3 4
-commit 1 2 3 4 5
-commit 1 2 3 4 5 6
+commit
+checkpointStart:truncate
+checkpointFillWal
+checkpointBackfillDb
+checkpointTruncateLog
+commit
+commit 1:3
+commit
+checkpointStart:truncate
+checkpointFillWal
+checkpointBackfillDb
+checkpointTruncateLog
+commit
+checkpointStart:full
+checkpointFillWal
+checkpointBackfillDb
+checkpointTruncateLog
+commit 1:6
 TRACE
 init
-commit 1
-commit 1 2
-commit 1 2 3
-commit 1 2 3 4
-commit 1 2 3 4 5
-commit 1 2 3 4 5 6
-checkpointStart:passive 1 2 3 4 5 6
-checkpointFillWal 1 2 3 4 5 6
-checkpointBackfillDb 1 2 3 4 5 6
-checkpointTruncateLog 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
-checkpointStart:passive 1 2 3 4 5 6 7
-checkpointFillWal 1 2 3 4 5 6 7
-checkpointBackfillDb 1 2 3 4 5 6 7
-checkpointTruncateLog 1 2 3 4 5 6 7
-commit 1 2 3 4 5 6 7 8
-checkpointStart:full 1 2 3 4 5 6 7 8
-checkpointFillWal 1 2 3 4 5 6 7 8
+commit 2:1
+checkpointStart:passive 2:1
+commit 2:2
+commit 2:2
+commit 2:2
+checkpointFillWal 2:2
+checkpointBackfillDb 2:2
+checkpointTruncateLog 2:2
+commit
+commit
+checkpointStart:full
+checkpointFillWal
+checkpointBackfillDb
+checkpointTruncateLog
+commit 3:7
+checkpointStart:full 3:7
+checkpointFillWal 3:7
+checkpointBackfillDb 3:7
 TRACE
 init
-commit 1
-checkpointStart:passive 1
-commit 1 2
-commit 1 2 3
-checkpointFillWal 1 2 3
-checkpointBackfillDb 1 2 3
-checkpointTruncateLog 1 2 3
-commit 1 2 3 4
-commit 1 2 3 4 5
-checkpointStart:truncate 1 2 3 4 5
-checkpointFillWal 1 2 3 4 5
-checkpointBackfillDb 1 2 3 4 5
-checkpointTruncateLog 1 2 3 4 5
-commit 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
-checkpointStart:full 1 2 3 4 5 6 7
-checkpointFillWal 1 2 3 4 5 6 7
-checkpointBackfillDb 1 2 3 4 5 6 7
+commit
+checkpointStart:passive
+commit 2:2
+commit
+commit
+checkpointFillWal
+checkpointBackfillDb
+checkpointTruncateLog
+checkpointStart:passive
+checkpointFillWal
+checkpointBackfillDb
+checkpointTruncateLog
+commit
+commit
+commit
+commit 3:8
+checkpointStart:full 3:8
+checkpointFillWal 3:8
 TRACE
 init
-commit 1
-checkpointStart:passive 1
-commit 1 2
-commit 1 2 3
-checkpointFillWal 1 2 3
-checkpointBackfillDb 1 2 3
-checkpointTruncateLog 1 2 3
-commit 1 2 3 4
-commit 1 2 3 4 5
-checkpointStart:truncate 1 2 3 4 5
-checkpointFillWal 1 2 3 4 5
-checkpointBackfillDb 1 2 3 4 5
-checkpointTruncateLog 1 2 3 4 5
-commit 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
-checkpointStart:full 1 2 3 4 5 6 7
-checkpointFillWal 1 2 3 4 5 6 7
-checkpointBackfillDb 1 2 3 4 5 6 7
+commit
+checkpointStart:passive
+commit 2:2
+commit
+commit
+checkpointFillWal
+checkpointBackfillDb
+checkpointTruncateLog
+checkpointStart:passive
+checkpointFillWal
+checkpointBackfillDb
+checkpointTruncateLog
+commit
+commit
+commit
+commit 3:8
+checkpointStart:full 3:8
+checkpointFillWal 3:8
 TRACE
 init
-commit 1
-checkpointStart:passive 1
-commit 1 2
-commit 1 2 3
-commit 1 2 3 4
-checkpointFillWal 1 2 3 4
-checkpointBackfillDb 1 2 3 4
-checkpointTruncateLog 1 2 3 4
-checkpointStart:full 1 2 3 4
-checkpointFillWal 1 2 3 4
-checkpointBackfillDb 1 2 3 4
-checkpointTruncateLog 1 2 3 4
-commit 1 2 3 4 5
-commit 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
-checkpointStart:full 1 2 3 4 5 6 7
-checkpointFillWal 1 2 3 4 5 6 7
-checkpointBackfillDb 1 2 3 4 5 6 7
+commit 3:1
+checkpointStart:passive 3:1
+commit 1:2 3:1
+checkpointFillWal 1:2 3:1
+checkpointBackfillDb 1:2 3:1
+checkpointTruncateLog 1:2 3:1
+checkpointStart:truncate 1:2 3:1
+checkpointFillWal 1:2 3:1
+checkpointBackfillDb 1:2 3:1
+checkpointTruncateLog 1:2 3:1
+commit 1:2 2:3 3:1
+checkpointStart:passive 1:2 2:3 3:1
+commit 1:2 3:1
+checkpointFillWal 1:2 3:1
+checkpointBackfillDb 1:2 3:1
+checkpointTruncateLog 1:2 3:1
+commit 1:2
+checkpointStart:full 1:2
 TRACE
 init
-commit 1
-commit 1 2
-commit 1 2 3
-commit 1 2 3 4
-commit 1 2 3 4 5
-checkpointStart:passive 1 2 3 4 5
-checkpointFillWal 1 2 3 4 5
-checkpointBackfillDb 1 2 3 4 5
-checkpointTruncateLog 1 2 3 4 5
-commit 1 2 3 4 5 6
-checkpointStart:passive 1 2 3 4 5 6
-checkpointFillWal 1 2 3 4 5 6
-checkpointBackfillDb 1 2 3 4 5 6
-checkpointTruncateLog 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
-checkpointStart:full 1 2 3 4 5 6 7
-checkpointFillWal 1 2 3 4 5 6 7
-checkpointBackfillDb 1 2 3 4 5 6 7
+commit 2:1
+checkpointStart:full 2:1
+checkpointFillWal 2:1
+checkpointBackfillDb 2:1
+checkpointTruncateLog 2:1
+commit 2:1 3:2
+checkpointStart:full 2:1 3:2
+checkpointFillWal 2:1 3:2
+checkpointBackfillDb 2:1 3:2
+checkpointTruncateLog 2:1 3:2
+commit 3:2
+commit 3:2
+commit 3:2
+commit 3:6
+checkpointStart:full 3:6
+checkpointFillWal 3:6
+checkpointBackfillDb 3:6
+checkpointTruncateLog 3:6
 TRACE
 init
-commit 1
-commit 1 2
-commit 1 2 3
-commit 1 2 3 4
-commit 1 2 3 4 5
-checkpointStart:passive 1 2 3 4 5
-checkpointFillWal 1 2 3 4 5
-checkpointBackfillDb 1 2 3 4 5
-checkpointTruncateLog 1 2 3 4 5
-commit 1 2 3 4 5 6
-checkpointStart:passive 1 2 3 4 5 6
-checkpointFillWal 1 2 3 4 5 6
-checkpointBackfillDb 1 2 3 4 5 6
-checkpointTruncateLog 1 2 3 4 5 6
-commit 1 2 3 4 5 6 7
-checkpointStart:full 1 2 3 4 5 6 7
-checkpointFillWal 1 2 3 4 5 6 7
-checkpointBackfillDb 1 2 3 4 5 6 7
+commit 2:1
+checkpointStart:full 2:1
+checkpointFillWal 2:1
+checkpointBackfillDb 2:1
+checkpointTruncateLog 2:1
+commit 2:1 3:2
+checkpointStart:full 2:1 3:2
+checkpointFillWal 2:1 3:2
+checkpointBackfillDb 2:1 3:2
+checkpointTruncateLog 2:1 3:2
+commit 3:2
+commit 3:2
+commit 3:2
+commit 3:6
+checkpointStart:full 3:6
+checkpointFillWal 3:6
+checkpointBackfillDb 3:6
+checkpointTruncateLog 3:6
 TRACE
 init
-commit 1
-checkpointStart:full 1
-checkpointFillWal 1
-checkpointBackfillDb 1
-checkpointTruncateLog 1
-commit 1 2
-commit 1 2 3
-commit 1 2 3 4
-checkpointStart:truncate 1 2 3 4
-checkpointFillWal 1 2 3 4
-checkpointBackfillDb 1 2 3 4
-checkpointTruncateLog 1 2 3 4
-commit 1 2 3 4 5
-commit 1 2 3 4 5 6
-checkpointStart:full 1 2 3 4 5 6
-checkpointFillWal 1 2 3 4 5 6
-checkpointBackfillDb 1 2 3 4 5 6
-checkpointTruncateLog 1 2 3 4 5 6
+commit 3:1
+checkpointStart:restart 3:1
+checkpointFillWal 3:1
+checkpointBackfillDb 3:1
+checkpointTruncateLog 3:1
+commit 3:2
+commit 3:2
+commit
+checkpointStart:passive
+commit
+commit
+checkpointFillWal
+checkpointBackfillDb
+checkpointTruncateLog
+commit 2:7
+checkpointStart:passive 2:7
+checkpointFillWal 2:7
+checkpointBackfillDb 2:7
 TRACE
 init
-commit 1
-commit 1 2
-commit 1 2 3
-checkpointStart:passive 1 2 3
-commit 1 2 3 4
-checkpointFillWal 1 2 3 4
-checkpointBackfillDb 1 2 3 4
-checkpointTruncateLog 1 2 3 4
-checkpointStart:truncate 1 2 3 4
-checkpointFillWal 1 2 3 4
-checkpointBackfillDb 1 2 3 4
-checkpointTruncateLog 1 2 3 4
-commit 1 2 3 4 5
-commit 1 2 3 4 5 6
-checkpointStart:full 1 2 3 4 5 6
-checkpointFillWal 1 2 3 4 5 6
-checkpointBackfillDb 1 2 3 4 5 6
-checkpointTruncateLog 1 2 3 4 5 6
+commit
+commit 2:2
+commit
+commit
+checkpointStart:restart
+checkpointFillWal
+checkpointBackfillDb
+checkpointTruncateLog
+commit
+checkpointStart:passive
+checkpointFillWal
+checkpointBackfillDb
+checkpointTruncateLog
+commit
+commit
+commit 1:8
+checkpointStart:full 1:8
+checkpointFillWal 1:8
 TRACE
 init
-commit 1
-checkpointStart:restart 1
-checkpointFillWal 1
-checkpointBackfillDb 1
-checkpointTruncateLog 1
-commit 1 2
-checkpointStart:truncate 1 2
-checkpointFillWal 1 2
-checkpointBackfillDb 1 2
-checkpointTruncateLog 1 2
-commit 1 2 3
-checkpointStart:truncate 1 2 3
-checkpointFillWal 1 2 3
-checkpointBackfillDb 1 2 3
-checkpointTruncateLog 1 2 3
-commit 1 2 3 4
-commit 1 2 3 4 5
-checkpointStart:passive 1 2 3 4 5
+commit 2:1
+checkpointStart:truncate 2:1
+checkpointFillWal 2:1
+checkpointBackfillDb 2:1
+checkpointTruncateLog 2:1
+commit 2:1
+checkpointStart:full 2:1
+checkpointFillWal 2:1
+checkpointBackfillDb 2:1
+checkpointTruncateLog 2:1
+commit
+commit
+commit 3:5
+checkpointStart:full 3:5
+checkpointFillWal 3:5
+checkpointBackfillDb 3:5
+checkpointTruncateLog 3:5
+commit 3:5
 TRACE
 init
-commit 1
-commit 1 2
-commit 1 2 3
-commit 1 2 3 4
-checkpointStart:passive 1 2 3 4
-checkpointFillWal 1 2 3 4
-checkpointBackfillDb 1 2 3 4
-checkpointTruncateLog 1 2 3 4
-commit 1 2 3 4 5
-checkpointStart:passive 1 2 3 4 5
-checkpointFillWal 1 2 3 4 5
-checkpointBackfillDb 1 2 3 4 5
-checkpointTruncateLog 1 2 3 4 5
-commit 1 2 3 4 5 6
-checkpointStart:full 1 2 3 4 5 6
-checkpointFillWal 1 2 3 4 5 6
-checkpointBackfillDb 1 2 3 4 5 6
-checkpointTruncateLog 1 2 3 4 5 6
+commit
+commit 1:2
+commit 1:3
+checkpointStart:passive 1:3
+checkpointFillWal 1:3
+checkpointBackfillDb 1:3
+checkpointTruncateLog 1:3
+commit 1:4
+checkpointStart:passive 1:4
+checkpointFillWal 1:4
+checkpointBackfillDb 1:4
+checkpointTruncateLog 1:4
+commit 1:4
+commit 1:6
+checkpointStart:restart 1:6
+checkpointFillWal 1:6
+checkpointBackfillDb 1:6
+checkpointTruncateLog 1:6
 TRACE
 init
-commit 1
-commit 1 2
-commit 1 2 3
-commit 1 2 3 4
-checkpointStart:passive 1 2 3 4
-checkpointFillWal 1 2 3 4
-checkpointBackfillDb 1 2 3 4
-checkpointTruncateLog 1 2 3 4
-commit 1 2 3 4 5
-checkpointStart:passive 1 2 3 4 5
-checkpointFillWal 1 2 3 4 5
-checkpointBackfillDb 1 2 3 4 5
-checkpointTruncateLog 1 2 3 4 5
-commit 1 2 3 4 5 6
-checkpointStart:full 1 2 3 4 5 6
-checkpointFillWal 1 2 3 4 5 6
-checkpointBackfillDb 1 2 3 4 5 6
-checkpointTruncateLog 1 2 3 4 5 6
+commit
+commit 1:2
+commit 1:3
+checkpointStart:passive 1:3
+checkpointFillWal 1:3
+checkpointBackfillDb 1:3
+checkpointTruncateLog 1:3
+commit 1:4
+checkpointStart:passive 1:4
+checkpointFillWal 1:4
+checkpointBackfillDb 1:4
+checkpointTruncateLog 1:4
+commit 1:4
+commit 1:6
+checkpointStart:restart 1:6
+checkpointFillWal 1:6
+checkpointBackfillDb 1:6
+checkpointTruncateLog 1:6
